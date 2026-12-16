@@ -28,7 +28,7 @@ import 'package:http/http.dart' as http;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.1.4';
+const String appVersion = '1.1.5';
 const Color teal = Color(0xFF00808C);
 
 void main() {
@@ -233,8 +233,9 @@ class _ClosetHomeState extends State<ClosetHome> {
     }
   }
 
-  Future<void> _downloadAndInstallUpdate() async {
-    final info = _updateInfo;
+  Future<void> _downloadAndInstallUpdate(
+      [Map<String, dynamic>? explicitInfo]) async {
+    final info = explicitInfo ?? _updateInfo;
     if (info == null) return;
     final url = (info['asset_url'] ?? '').toString();
     final name = (info['asset_name'] ?? '').toString();
@@ -276,6 +277,78 @@ class _ClosetHomeState extends State<ClosetHome> {
         _updateDownloading = false;
         _updateStatus = 'Download failed — check your connection and try again.';
       });
+    }
+  }
+
+  bool _versionNewer(String a, String b) {
+    List<int> parse(String s) => s
+        .replaceAll(RegExp(r'^v'), '')
+        .split('.')
+        .map((p) => int.tryParse(RegExp(r'^\d+').firstMatch(p)?.group(0) ?? '') ?? 0)
+        .toList();
+    final x = parse(a);
+    final y = parse(b);
+    final len = x.length > y.length ? x.length : y.length;
+    for (var i = 0; i < len; i++) {
+      final xi = i < x.length ? x[i] : 0;
+      final yi = i < y.length ? y[i] : 0;
+      if (xi != yi) return xi > yi;
+    }
+    return false;
+  }
+
+  Future<void> _reinstallPatch() async {
+    setState(() => _updateStatus = 'Preparing reinstall…');
+    try {
+      final resp = await http.get(
+        Uri.parse(
+            'https://api.github.com/repos/shawnrodis/UtilityCloset/releases/latest'),
+        headers: {
+          'User-Agent': 'UtilityCloset',
+          'Accept': 'application/vnd.github+json'
+        },
+      ).timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) {
+        setState(() => _updateStatus =
+            'Could not prepare reinstall (HTTP ${resp.statusCode}).');
+        return;
+      }
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final tag =
+          ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
+      if (tag.isEmpty) {
+        setState(() => _updateStatus =
+            'Could not prepare reinstall (no releases found).');
+        return;
+      }
+      if (_versionNewer(appVersion, tag)) {
+        setState(() => _updateStatus =
+            'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
+        return;
+      }
+      final expected = 'UtilityCloset-Setup-v$tag.exe';
+      Map<String, dynamic>? asset;
+      for (final a in (body['assets'] as List?) ?? []) {
+        if (a is Map<String, dynamic> && a['name'] == expected) asset = a;
+      }
+      final assetUrl =
+          asset == null ? '' : (asset['browser_download_url'] as String?) ?? '';
+      if (asset == null || assetUrl.isEmpty) {
+        setState(() => _updateStatus =
+            'Reinstall file not found on the releases page.');
+        return;
+      }
+      setState(() => _updateStatus = _versionNewer(tag, appVersion)
+          ? 'Installing v$tag (you have v$appVersion) — downloading…'
+          : 'Reinstalling v$tag over this copy — downloading…');
+      await _downloadAndInstallUpdate({
+        'version': tag,
+        'asset_url': assetUrl,
+        'asset_name': expected,
+        'asset_size': (asset['size'] as int?) ?? 0,
+      });
+    } catch (e) {
+      setState(() => _updateStatus = 'Could not prepare reinstall: $e');
     }
   }
 
@@ -1070,9 +1143,31 @@ class _ClosetHomeState extends State<ClosetHome> {
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
-                        onPressed: () => _checkUpdates(silent: false),
+                        onPressed: _updateDownloading
+                            ? null
+                            : () => _checkUpdates(silent: false),
                         child: const Text('Check for updates')),
                   ),
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: ElevatedButton(
+                        onPressed:
+                            _updateDownloading ? null : _reinstallPatch,
+                        child: const Text('Reinstall / patch')),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(12, 4, 12, 0),
+                    child: Text(
+                        'Reinstall downloads the latest release and installs it over this copy — use it to repair a broken install.',
+                        style: TextStyle(fontSize: 11)),
+                  ),
+                  if (_updateDownloading)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                      child: Text(
+                          'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%'),
+                    ),
                   if (_updateStatus.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.all(12),
