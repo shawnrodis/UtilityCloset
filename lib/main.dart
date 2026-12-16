@@ -21,14 +21,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.1.5';
+const String appVersion = '1.1.6';
 const Color teal = Color(0xFF00808C);
 
 void main() {
@@ -122,6 +125,10 @@ class _ClosetHomeState extends State<ClosetHome> {
   double _updateProgress = 0;
   bool _busy = false;
   bool _started = false;
+  final _shotKey = GlobalKey();
+  final _contentScroll = ScrollController();
+  bool _capturing = false;
+  String _shotStatus = '';
 
   @override
   void initState() {
@@ -349,6 +356,150 @@ class _ClosetHomeState extends State<ClosetHome> {
       });
     } catch (e) {
       setState(() => _updateStatus = 'Could not prepare reinstall: $e');
+    }
+  }
+
+  // ---------------------------------------------------------- Screenshots
+  // Sidebar > Capture all sections: every section top to bottom as
+  // PNGs for updating the GitHub pictures, mirroring File Namer AI.
+  // Stable filenames, overwritten each run, in the Downloads folder.
+
+  Directory _downloadsDir() {
+    // Resolve the real Downloads known folder: it is often
+    // redirected (OneDrive, another drive), so assuming it lives
+    // inside the user profile can be the wrong place entirely.
+    try {
+      final r = Process.runSync('reg', [
+        'query',
+        r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
+        '/v',
+        '{374DE290-123F-4565-9164-39C4925E467B}',
+      ]);
+      if (r.exitCode == 0) {
+        final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
+            .firstMatch(r.stdout.toString());
+        var path = m?.group(1)?.trim() ?? '';
+        path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
+          return Platform.environment[mm.group(1)] ?? mm.group(0)!;
+        });
+        if (path.isNotEmpty) return Directory(path);
+      }
+    } catch (_) {
+      // Fall through to the profile default below.
+    }
+    final home = Platform.environment['USERPROFILE'];
+    if (home != null && home.isNotEmpty) {
+      return Directory(p.join(home, 'Downloads'));
+    }
+    return Directory(
+        p.join(Directory.systemTemp.path, 'UtilityCloset-screenshots'));
+  }
+
+  Future<void> _openScreenshotFolder() async {
+    final dir = _downloadsDir();
+    try {
+      await dir.create(recursive: true);
+      await Process.start('explorer.exe', [dir.path]);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _shotStatus = 'Could not open folder: $e');
+      }
+    }
+  }
+
+  Future<void> _captureAllSections() async {
+    if (_capturing || _busy) return;
+    setState(() {
+      _capturing = true;
+      _shotStatus = '';
+    });
+    final dir = _downloadsDir();
+    var saved = 0;
+    final originalNav = _nav;
+    final savedOffset =
+        _contentScroll.hasClients ? _contentScroll.offset : 0.0;
+    const slugs = {
+      Nav.overview: 'overview',
+      Nav.drives: 'network-drives',
+      Nav.printers: 'printers',
+      Nav.backup: 'backup-restore',
+      Nav.repairs: 'repairs',
+      Nav.annoyances: 'windows-annoyances',
+      Nav.log: 'log',
+    };
+    try {
+      await dir.create(recursive: true);
+
+      Future<void> settle() async {
+        await WidgetsBinding.instance.endOfFrame;
+        await Future.delayed(const Duration(milliseconds: 250));
+        await WidgetsBinding.instance.endOfFrame;
+      }
+
+      Future<void> shot(String name) async {
+        final boundary = _shotKey.currentContext?.findRenderObject()
+            as RenderRepaintBoundary?;
+        if (boundary == null) return;
+        final image = await boundary.toImage(pixelRatio: 2.0);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        if (data == null) return;
+        await File(p.join(dir.path, name))
+            .writeAsBytes(data.buffer.asUint8List());
+        saved++;
+      }
+
+      for (final nav in Nav.values) {
+        setState(() => _nav = nav);
+        await settle();
+        var shots = 0;
+        if (_contentScroll.hasClients) {
+          var offset = 0.0;
+          var i = 1;
+          while (true) {
+            final pos = _contentScroll.position;
+            final max = pos.maxScrollExtent;
+            _contentScroll.jumpTo(offset.clamp(0.0, max));
+            await settle();
+            await shot('${slugs[nav]}-$i.png');
+            shots = i;
+            i++;
+            // Stop once the bottom is visible in the shot just
+            // taken; a final clamped step would only duplicate it.
+            if (offset + pos.viewportDimension >= max || i > 50) break;
+            offset += pos.viewportDimension * 0.92;
+            if (offset > max) offset = max;
+          }
+        } else {
+          await shot('${slugs[nav]}-1.png');
+          shots = 1;
+        }
+        // Remove higher-numbered leftovers from a previous, longer
+        // capture of this section. Downloads is a shared folder,
+        // so nothing else is touched.
+        for (var n = shots + 1; n <= shots + 20; n++) {
+          final stale = File(p.join(dir.path, '${slugs[nav]}-$n.png'));
+          try {
+            if (await stale.exists()) await stale.delete();
+          } catch (_) {}
+        }
+      }
+
+      if (mounted) {
+        setState(
+            () => _shotStatus = 'Saved $saved screenshot(s) to ${dir.path}');
+      }
+    } catch (e) {
+      if (mounted) setState(() => _shotStatus = 'Screenshot failed: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _nav = originalNav);
+        await WidgetsBinding.instance.endOfFrame;
+        if (mounted && _contentScroll.hasClients) {
+          final max = _contentScroll.position.maxScrollExtent;
+          _contentScroll.jumpTo(savedOffset.clamp(0.0, max));
+        }
+        if (mounted) setState(() => _capturing = false);
+      }
     }
   }
 
@@ -1107,7 +1258,9 @@ class _ClosetHomeState extends State<ClosetHome> {
   @override
   Widget build(BuildContext context) {
     final navIndex = Nav.values.indexOf(_nav);
-    return Scaffold(
+    return RepaintBoundary(
+      key: _shotKey,
+      child: Scaffold(
       body: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1179,6 +1332,33 @@ class _ClosetHomeState extends State<ClosetHome> {
                     child: ElevatedButton(
                         onPressed: _showAbout, child: const Text('About')),
                   ),
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: ElevatedButton(
+                        onPressed: (_capturing || _busy)
+                            ? null
+                            : _captureAllSections,
+                        child: const Text('Capture all sections')),
+                  ),
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: ElevatedButton(
+                        onPressed: _openScreenshotFolder,
+                        child: const Text('Open folder')),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(12, 4, 12, 0),
+                    child: Text(
+                        'Capture saves every section, scrolled top to bottom, as PNGs in your Downloads folder — for updating the GitHub pictures.',
+                        style: TextStyle(fontSize: 11)),
+                  ),
+                  if (_shotStatus.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(_shotStatus),
+                    ),
                   const SizedBox(height: 12),
                 ],
               ),
@@ -1187,6 +1367,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           const VerticalDivider(width: 1),
           Expanded(
             child: SingleChildScrollView(
+              controller: _contentScroll,
               padding: const EdgeInsets.all(12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1230,6 +1411,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
