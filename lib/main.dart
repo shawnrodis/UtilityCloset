@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.1.6';
+const String appVersion = '1.1.7';
 const Color teal = Color(0xFF00808C);
 
 void main() {
@@ -361,7 +361,7 @@ class _ClosetHomeState extends State<ClosetHome> {
 
   // ---------------------------------------------------------- Screenshots
   // Sidebar > Capture all sections: every section top to bottom as
-  // PNGs for updating the GitHub pictures, mirroring File Namer AI.
+  // PNGs, mirroring File Namer AI.
   // Stable filenames, overwritten each run, in the Downloads folder.
 
   Directory _downloadsDir() {
@@ -1351,7 +1351,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                   const Padding(
                     padding: EdgeInsets.fromLTRB(12, 4, 12, 0),
                     child: Text(
-                        'Capture saves every section, scrolled top to bottom, as PNGs in your Downloads folder — for updating the GitHub pictures.',
+                        'Capture saves every section, scrolled top to bottom, as PNGs in your Downloads folder.',
                         style: TextStyle(fontSize: 11)),
                   ),
                   if (_shotStatus.isNotEmpty)
