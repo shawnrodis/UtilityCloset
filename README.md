@@ -17,22 +17,30 @@ Requests administrator rights on launch (every tool needs them) — the
 installer is admin, and the Windows runner manifest is patched to
 `requireAdministrator` in the build workflow.
 
-## Screenshot
+## Screenshots
 
 <p align="center">
-  <img src="assets/screenshot-v1.1.2.png" alt="The Utility Closet main window" width="520">
+  <img src="assets/screenshot-overview.png" alt="The Utility Closet Overview: network drives, printers, backup, and Windows annoyances at a glance" width="640">
 </p>
 
 <p align="center">
-  <img src="assets/screenshot-overview.png" alt="The Utility Closet Overview tab: network drives, printers, backup, and Windows annoyances at a glance" width="520">
+  <img src="assets/screenshot-network-drives.png" alt="Network Drives & Locations: drive-letter mappings and network-location shortcuts" width="640">
 </p>
 
 <p align="center">
-  <img src="assets/screenshot-repairs.png" alt="The Utility Closet Repairs tab: System File Checker, DISM image repair, display cache, and icon cache" width="520">
+  <img src="assets/screenshot-printers.png" alt="Printers: queue printer paths, add them in bulk, set the default" width="640">
 </p>
 
 <p align="center">
-  <img src="assets/screenshot-annoyances.png" alt="The Utility Closet Windows Annoyances tab: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="520">
+  <img src="assets/screenshot-backup-restore.png" alt="Backup & Restore: export and import drives, printers, and monitor layout" width="640">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot-repairs.png" alt="Repairs: System File Checker, DISM image repair, display cache, and icon cache" width="640">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
 ## Download
