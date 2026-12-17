@@ -43,6 +43,19 @@ installer is admin, and the Windows runner manifest is patched to
   <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
+## What's new in v1.2.0
+
+- **Auto-update, Homestead-style.** Every opening checks GitHub for a
+  newer version — and for a same-version *patched* build, by comparing
+  the release asset fingerprint (`name|size|updated_at|digest`) with
+  the asset this install came from. **Update now** downloads the
+  installer, verifies it (exact name, size, MZ header, SHA-256 against
+  GitHub's digest), installs it silently, and relaunches the app.
+  Dismissing is per asset: that exact build stays quiet on opening,
+  a newer or re-patched build asks again, and **Check for updates**
+  always shows it. If anything fails, **Run installer manually** and
+  **Open releases page** are offered instead of stranding you.
+
 ## Download
 
 Grab the latest `UtilityCloset-Setup-vX.Y.Z.exe` installer from
@@ -79,8 +92,10 @@ Start Menu and desktop shortcuts plus an uninstaller.
   all tray icons, Microsoft Copilot (off uninstalls the app, on
   reinstalls it via winget; Microsoft 365 Copilot left alone), and
   Reset to defaults covering every toggle on the page.
-- **Log + Copy Log**, **Check for updates** (downloads the installer
-  and launches it, then exits so it can replace the app), **About**.
+- **Log + Copy Log**, **auto-update on opening** (new versions and
+  same-version patched builds via asset fingerprint; verified
+  download, silent install + relaunch, per-asset dismiss, manual
+  fallback), **Check for updates**, **Reinstall / patch**, **About**.
 - Follows the Windows light/dark app theme. Teal accent, sidebar
   navigation + Overview dashboard.
 

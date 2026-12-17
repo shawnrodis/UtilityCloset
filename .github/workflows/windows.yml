@@ -14,6 +14,8 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Test Rust core
+        run: cargo test --manifest-path rust/Cargo.toml
       - name: Build Rust core (utility_closet_core.dll)
         run: cargo build --release --manifest-path rust/Cargo.toml
       - name: Generate Windows runner and use repo app code
@@ -96,4 +98,4 @@ jobs:
           name: utility-closet-windows
           path: |
             UtilityCloset-Windows.zip
-            installer/UtilityCloset-Setup-v1.1.7.exe
+            installer/UtilityCloset-Setup-v1.2.0.exe

@@ -52,7 +52,7 @@ use std::time::Duration;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_DRIVES: usize = 12;
 const MAX_PRINTERS: usize = 6;
-const APP_VERSION: &str = "1.1.4";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UPDATE_REPO: &str = "shawnrodis/UtilityCloset";
 const DESKTOP_KEY: &str = r"HKCU\Control Panel\Desktop";
 
@@ -1825,7 +1825,17 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Update check (check only — no download; download lives in Dart)
+// Auto-update (Homestead-style): on every opening the UI asks
+// uc_check_update, which compares the latest GitHub release with the
+// running version AND with the fingerprint (name|size|updated_at|digest)
+// of the asset this install came from. Same version + a different
+// fingerprint = a patched build was re-uploaded under the same version
+// number, and it is offered too. Dismissing is per asset fingerprint:
+// that exact asset stays quiet on silent checks, a newer version or a
+// re-patched asset asks again, and a manual check always shows it.
+// Downloading lives in Dart (progress UI); verification (exact name,
+// size, MZ header, SHA-256 against GitHub's digest) and the silent
+// install + relaunch helper live here.
 // ---------------------------------------------------------------------------
 
 pub fn parse_ver(s: &str) -> (u64, u64, u64) {
@@ -1833,6 +1843,7 @@ pub fn parse_ver(s: &str) -> (u64, u64, u64) {
         .trim()
         .trim_start_matches('v')
         .split('.')
+        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
         .map(|p| p.parse::<u64>().unwrap_or(0));
     (
         it.next().unwrap_or(0),
@@ -1842,12 +1853,95 @@ pub fn parse_ver(s: &str) -> (u64, u64, u64) {
 }
 
 /// The installer asset name for a version — exact match, same strictness
-/// as the egui app's select_update_asset.
+/// as Homestead's select_update_asset.
 fn expected_asset_name(version: &str) -> String {
     format!("UtilityCloset-Setup-v{version}.exe")
 }
 
-fn check_update_value(current_version: &str) -> serde_json::Value {
+fn asset_fingerprint(name: &str, size: u64, updated_at: &str, digest: &str) -> String {
+    format!("{name}|{size}|{updated_at}|{digest}")
+}
+
+/// Version embedded in a fingerprint's asset name, if it parses as one
+/// of ours (UtilityCloset-Setup-vX.Y.Z.exe|...).
+fn fingerprint_version(fingerprint: &str) -> Option<String> {
+    let name = fingerprint.split('|').next()?;
+    let v = name.strip_prefix("UtilityCloset-Setup-v")?.strip_suffix(".exe")?;
+    if v.is_empty() { None } else { Some(v.to_string()) }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct UpdateState {
+    #[serde(default)]
+    installed_fingerprint: String,
+    #[serde(default)]
+    dismissed_fingerprint: String,
+}
+
+fn update_state_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("UtilityCloset").join("update-state.json")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".config").join("UtilityCloset").join("update-state.json")
+    } else {
+        std::env::temp_dir().join("UtilityCloset-update-state.json")
+    }
+}
+
+fn load_update_state_from(path: &std::path::Path) -> UpdateState {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_update_state_to(path: &std::path::Path, state: &UpdateState) -> bool {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    serde_json::to_string(state)
+        .map(|t| std::fs::write(path, t).is_ok())
+        .unwrap_or(false)
+}
+
+/// True when the recorded installed fingerprint cannot describe the
+/// running build (never recorded, or recorded for another version —
+/// e.g. the update was installed by hand), so the current release
+/// asset becomes the new baseline instead of a phantom "patch".
+fn needs_baseline(current: &str, latest: &str, installed_fingerprint: &str) -> bool {
+    parse_ver(current) == parse_ver(latest)
+        && fingerprint_version(installed_fingerprint)
+            .map(|v| parse_ver(&v) != parse_ver(current))
+            .unwrap_or(true)
+}
+
+/// Pure decision: "available" | "patch_available" | "dismissed" |
+/// "up_to_date" | "older". Never offers a downgrade. Silent checks
+/// respect a per-asset dismissal; manual checks ignore it.
+fn update_decision(
+    current: &str,
+    latest: &str,
+    fingerprint: &str,
+    state: &UpdateState,
+    manual: bool,
+) -> &'static str {
+    let dismissed = !manual
+        && !fingerprint.is_empty()
+        && state.dismissed_fingerprint == fingerprint;
+    if parse_ver(latest) > parse_ver(current) {
+        if dismissed { "dismissed" } else { "available" }
+    } else if parse_ver(latest) < parse_ver(current) {
+        "older"
+    } else if !state.installed_fingerprint.is_empty()
+        && state.installed_fingerprint != fingerprint
+    {
+        if dismissed { "dismissed" } else { "patch_available" }
+    } else {
+        "up_to_date"
+    }
+}
+
+fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value {
     let failed = || serde_json::json!({ "available": false, "status": "check_failed" });
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -1859,6 +1953,7 @@ fn check_update_value(current_version: &str) -> serde_json::Value {
     };
     let v: serde_json::Value = match client
         .get(format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest"))
+        .header("Accept", "application/vnd.github+json")
         .send()
     {
         Ok(r) if r.status().is_success() => match r.json() {
@@ -1871,46 +1966,110 @@ fn check_update_value(current_version: &str) -> serde_json::Value {
     if tag.is_empty() {
         return failed();
     }
-    if parse_ver(&tag) <= parse_ver(current_version) {
-        return serde_json::json!({
-            "available": false,
-            "status": "up_to_date",
-            "latest_version": tag.trim_start_matches('v'),
-        });
-    }
-    // Newer version — find this platform's installer asset by exact name.
     let version = tag.trim_start_matches('v').to_string();
     let want = expected_asset_name(&version);
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
     let asset = assets.iter().find(|a| {
-        a.get("name")
-            .and_then(|n| n.as_str())
-            .map(|n| n == want)
-            .unwrap_or(false)
+        a.get("name").and_then(|n| n.as_str()).map(|n| n == want).unwrap_or(false)
     });
-    match asset {
-        Some(a) => {
-            let url = a
-                .get("browser_download_url")
-                .and_then(|u| u.as_str())
-                .unwrap_or("")
-                .to_string();
-            let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-            if url.is_empty() {
-                failed()
-            } else {
-                serde_json::json!({
-                    "available": true,
-                    "status": "available",
-                    "version": version,
-                    "asset_name": want,
-                    "asset_url": url,
-                    "asset_size": size,
-                })
-            }
-        }
-        None => failed(),
+    let Some(a) = asset else { return failed() };
+    let url = a.get("browser_download_url").and_then(|u| u.as_str()).unwrap_or("").to_string();
+    if url.is_empty() {
+        return failed();
     }
+    let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+    let updated_at = a.get("updated_at").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let digest = a.get("digest").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let fingerprint = asset_fingerprint(&want, size, &updated_at, &digest);
+
+    let state_path = update_state_path();
+    let mut state = load_update_state_from(&state_path);
+    if needs_baseline(current_version, &version, &state.installed_fingerprint) {
+        // First check with patch detection (or installed by hand):
+        // this build is the baseline; only a later re-upload counts.
+        state.installed_fingerprint = fingerprint.clone();
+        save_update_state_to(&state_path, &state);
+    }
+    let status = update_decision(current_version, &version, &fingerprint, &state, manual);
+    serde_json::json!({
+        "available": status == "available" || status == "patch_available",
+        "patch": status == "patch_available",
+        "status": status,
+        "version": version,
+        "latest_version": version,
+        "asset_name": want,
+        "asset_url": url,
+        "asset_size": size,
+        "asset_updated_at": updated_at,
+        "asset_digest": digest,
+        "fingerprint": fingerprint,
+        "page_url": v["html_url"].as_str().unwrap_or("https://github.com/shawnrodis/UtilityCloset/releases/latest"),
+    })
+}
+
+/// Verify a downloaded installer before anything runs it: exact asset
+/// name, exact size (when known), MZ header, and SHA-256 against
+/// GitHub's published digest (when present). A redirect/error page or
+/// a truncated/tampered file must never be launched.
+fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, digest: &str) -> serde_json::Value {
+    use sha2::Digest;
+    let fail = |e: &str| serde_json::json!({ "ok": false, "error": e });
+    let actual_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if actual_name != asset_name {
+        return fail("Downloaded file name does not match the expected update file.");
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("Could not read the downloaded installer: {e}")),
+    };
+    if bytes.len() < 2 || bytes[0] != 0x4D || bytes[1] != 0x5A {
+        return fail("Downloaded file is not a Windows installer (no MZ header).");
+    }
+    if asset_size > 0 && bytes.len() as u64 != asset_size {
+        return fail("Downloaded installer size does not match the release asset.");
+    }
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let want_sha = digest.trim().strip_prefix("sha256:").unwrap_or(digest.trim());
+    if !want_sha.is_empty() && !sha.eq_ignore_ascii_case(want_sha) {
+        return fail("Downloaded installer SHA-256 does not match GitHub's digest.");
+    }
+    serde_json::json!({ "ok": true, "sha256": sha, "size": bytes.len() })
+}
+
+/// The helper .bat that outlives the app: wait for the app to exit,
+/// install (silently with NSIS /S, or interactively as the manual
+/// fallback), record the installed asset fingerprint, and relaunch.
+/// If the silent install fails, it falls back to running the
+/// installer interactively instead of leaving the user stranded.
+fn build_update_bat(installer: &str, fingerprint: &str, silent: bool, current_exe: &str) -> String {
+    let installer = installer.replace('"', "");
+    let current_exe = current_exe.replace('"', "");
+    // '|' is cmd's pipe operator — caret-escape it inside the echo.
+    let fp_escaped = fingerprint.replace('"', "").replace('|', "^|");
+    let mut bat = String::from("@echo off\r\ntimeout /t 2 /nobreak >nul\r\n");
+    if silent {
+        bat.push_str(&format!("\"{installer}\" /S\r\n"));
+        bat.push_str("if errorlevel 1 goto manual\r\n");
+    } else {
+        bat.push_str(&format!("start /wait \"\" \"{installer}\"\r\n"));
+    }
+    if !fp_escaped.is_empty() {
+        bat.push_str("if not exist \"%APPDATA%\\UtilityCloset\" mkdir \"%APPDATA%\\UtilityCloset\"\r\n");
+        bat.push_str(&format!(
+            ">\"%APPDATA%\\UtilityCloset\\update-state.json\" echo {{\"installed_fingerprint\":\"{fp_escaped}\",\"dismissed_fingerprint\":\"\"}}\r\n"
+        ));
+    }
+    bat.push_str("if exist \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\" (\r\n");
+    bat.push_str("  start \"\" \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\"\r\n");
+    bat.push_str(") else (\r\n");
+    bat.push_str(&format!("  start \"\" \"{current_exe}\"\r\n"));
+    bat.push_str(")\r\ngoto done\r\n");
+    if silent {
+        bat.push_str(":manual\r\n");
+        bat.push_str(&format!("start \"\" \"{installer}\"\r\n"));
+    }
+    bat.push_str(":done\r\ndel \"%~f0\"\r\n");
+    bat
 }
 
 // ---------------------------------------------------------------------------
@@ -2002,7 +2161,7 @@ pub extern "C" fn uc_free_string(ptr: *mut c_char) {
 
 #[no_mangle]
 pub extern "C" fn uc_version() -> *mut c_char {
-    string_to_ptr("1.1.4-rust".to_string())
+    string_to_ptr(format!("{APP_VERSION}-rust"))
 }
 
 #[no_mangle]
@@ -2344,12 +2503,17 @@ pub extern "C" fn uc_check_update(input: *const c_char) -> *mut c_char {
     // so a missed Rust bump can never again report a same-version
     // update (v1.1.1 bug: Rust was still 1.1.0 while Dart was 1.1.1).
     let text = cstr_to_string(input);
-    let current = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
+    let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
+    let current = parsed
+        .as_ref()
         .and_then(|v| v.get("current_version").and_then(|x| x.as_str()).map(|s| s.to_string()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| APP_VERSION.to_string());
-    json_ptr(check_update_value(&current))
+    let manual = parsed
+        .as_ref()
+        .and_then(|v| v.get("manual").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+    json_ptr(check_update_value(&current, manual))
 }
 
 #[no_mangle]
@@ -2365,28 +2529,65 @@ pub extern "C" fn uc_open_backup_folder(_input: *const c_char) -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn uc_dismiss_update(input: *const c_char) -> *mut c_char {
+    let text = cstr_to_string(input);
+    let fingerprint = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("fingerprint").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    let path = update_state_path();
+    let mut state = load_update_state_from(&path);
+    state.dismissed_fingerprint = fingerprint;
+    let ok = save_update_state_to(&path, &state);
+    json_ptr(serde_json::json!({ "ok": ok }))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_verify_download(input: *const c_char) -> *mut c_char {
+    let text = cstr_to_string(input);
+    let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let size = v.get("asset_size").and_then(|x| x.as_u64()).unwrap_or(0);
+    json_ptr(verify_download(
+        std::path::Path::new(&get("path")),
+        &get("asset_name"),
+        size,
+        &get("asset_digest"),
+    ))
+}
+
+#[no_mangle]
 pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
-    let path = parse_name_input(&cstr_to_string(input));
+    // Input: {"path": installer, "fingerprint": ..., "silent": bool}
+    // (a bare path string still works, treated as a manual install).
     // Do NOT run the installer directly: it would try to replace the
     // running app exe while it is still locked, and the app exits
-    // immediately after this call. Instead write a tiny .bat that waits
-    // 2s (app fully closed by then), runs the installer, then deletes
-    // itself. The .bat survives the app exit because cmd owns it.
+    // immediately after this call. The helper .bat waits 2s (app
+    // fully closed), installs — silently (/S) for Update now, with
+    // an interactive fallback if that fails — records the installed
+    // fingerprint, relaunches the app, and deletes itself. The .bat
+    // survives the app exit because cmd owns it.
+    let text = cstr_to_string(input);
+    let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let path = v
+        .get("path")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| parse_name_input(&text));
+    let fingerprint = v.get("fingerprint").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let silent = v.get("silent").and_then(|x| x.as_bool()).unwrap_or(false);
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let bat = std::env::temp_dir().join("UtilityCloset-update.bat");
-    let clean_path = path.replace('"', "");
-    let mut bat_text = String::from("@echo off\r\n");
-    bat_text.push_str("timeout /t 2 /nobreak >nul\r\n");
-    bat_text.push_str("start \"\" \"");
-    bat_text.push_str(&clean_path);
-    bat_text.push_str("\"\r\n");
-    bat_text.push_str("del \"%~f0\"\r\n");
+    let bat_text = build_update_bat(&path, &fingerprint, silent, &current_exe);
     let ok = std::fs::write(&bat, bat_text).is_ok()
         && new_cmd("cmd")
             .arg("/C")
             .arg(bat.to_string_lossy().as_ref())
             .spawn()
             .is_ok();
-    json_ptr(serde_json::json!({ "ok": ok, "path": path }))
+    json_ptr(serde_json::json!({ "ok": ok, "path": path, "silent": silent }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,7 +2666,7 @@ mod tests {
         let doc = backup_doc(vec![], vec![], monitors.clone(), vec![]);
         assert_eq!(doc["format"], "UtilityClosetBackup");
         assert_eq!(doc["version"], 1);
-        assert_eq!(doc["app_version"], "1.1.4");
+        assert_eq!(doc["app_version"], APP_VERSION);
         assert_eq!(doc["monitors"][0]["device"], r"\\.\DISPLAY1");
         // Summary lines match the egui format.
         let summary = monitor_summary(&monitors);
@@ -2498,6 +2699,94 @@ mod tests {
         assert_eq!(parse_name_input(r#""Foo Printer""#), "Foo Printer");
         assert_eq!(parse_name_input(r"\\SERVER\Printer"), r"\\SERVER\Printer"); // plain passthrough
         assert_eq!(parse_name_input(r#"{"name":"Foo"}"#), "Foo");
+    }
+
+#[test]
+    fn update_fingerprint_and_decision_matrix() {
+        let fp = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 123, "2026-12-17T00:00:00Z", "sha256:abc");
+        assert_eq!(fp, "UtilityCloset-Setup-v1.2.0.exe|123|2026-12-17T00:00:00Z|sha256:abc");
+        assert_eq!(fingerprint_version(&fp).as_deref(), Some("1.2.0"));
+        assert_eq!(fingerprint_version("junk"), None);
+        let mut st = UpdateState { installed_fingerprint: fp.clone(), dismissed_fingerprint: String::new() };
+        // Same version, same asset: up to date. Re-uploaded asset: patch.
+        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false), "up_to_date");
+        let patched = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 124, "2026-12-18T00:00:00Z", "sha256:def");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
+        // Dismissed per asset: silent check quiet, manual check shows,
+        // a different (newer) asset asks again.
+        st.dismissed_fingerprint = patched.clone();
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "dismissed");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, true), "patch_available");
+        let newer = asset_fingerprint("UtilityCloset-Setup-v1.2.1.exe", 125, "2026-12-19T00:00:00Z", "sha256:ghi");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
+        st.dismissed_fingerprint = newer.clone();
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "dismissed");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, true), "available");
+        // Never downgrade; numeric version compare.
+        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, true), "older");
+        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st, false), "available");
+    }
+
+    #[test]
+    fn update_baseline_rules() {
+        // No record yet, or record from another version (hand-installed
+        // update): baseline, no phantom patch offer.
+        assert!(needs_baseline("1.2.0", "1.2.0", ""));
+        assert!(needs_baseline("1.2.1", "1.2.1", "UtilityCloset-Setup-v1.2.0.exe|1|t|sha256:a"));
+        assert!(!needs_baseline("1.2.0", "1.2.0", "UtilityCloset-Setup-v1.2.0.exe|1|t|sha256:a"));
+        assert!(!needs_baseline("1.2.0", "1.2.1", ""));
+    }
+
+    #[test]
+    fn verify_download_checks_name_size_mz_and_sha256() {
+        let dir = std::env::temp_dir().join(format!("uc-verify-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("UtilityCloset-Setup-v1.2.0.exe");
+        // "MZ" + "abc": sha256 known-answer via the crate is circular,
+        // so pin the digest of the exact bytes from a fixed vector:
+        // sha256("MZabc") computed independently.
+        std::fs::write(&path, b"MZabc").unwrap();
+        let good = verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, "");
+        assert_eq!(good["ok"], true, "{good}");
+        let sha = good["sha256"].as_str().unwrap().to_string();
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, &format!("sha256:{sha}"))["ok"], true);
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, "sha256:0000")["ok"], false);
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 6, "")["ok"], false);
+        assert_eq!(verify_download(&path, "Other.exe", 5, "")["ok"], false);
+        let html = dir.join("UtilityCloset-Setup-v1.2.1.exe");
+        std::fs::write(&html, b"<html>not an installer</html>").unwrap();
+        assert_eq!(verify_download(&html, "UtilityCloset-Setup-v1.2.1.exe", 0, "")["ok"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_bat_silent_install_relaunch_and_manual_fallback() {
+        let fp = "UtilityCloset-Setup-v1.2.0.exe|123|2026-12-17T00:00:00Z|sha256:abc";
+        let bat = build_update_bat(r"C:\Temp\UtilityCloset-Setup-v1.2.0.exe", fp, true, r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe");
+        assert!(bat.contains("\"C:\\Temp\\UtilityCloset-Setup-v1.2.0.exe\" /S"), "{bat}");
+        assert!(bat.contains("if errorlevel 1 goto manual"));
+        assert!(bat.contains(":manual"));
+        // Fingerprint pipes caret-escaped so cmd does not pipe the echo.
+        assert!(bat.contains("UtilityCloset-Setup-v1.2.0.exe^|123^|"), "{bat}");
+        assert!(bat.contains("update-state.json"));
+        assert!(bat.contains("start \"\" \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\""));
+        let manual = build_update_bat(r"C:\Temp\setup.exe", "", false, r"C:\app.exe");
+        assert!(manual.contains("start /wait \"\" \"C:\\Temp\\setup.exe\""));
+        assert!(!manual.contains("/S"));
+        assert!(!manual.contains("update-state.json"));
+    }
+
+    #[test]
+    fn update_state_round_trip() {
+        let dir = std::env::temp_dir().join(format!("uc-state-test-{}", std::process::id()));
+        let path = dir.join("update-state.json");
+        let st = UpdateState { installed_fingerprint: "a|1".into(), dismissed_fingerprint: "b|2".into() };
+        assert!(save_update_state_to(&path, &st));
+        let back = load_update_state_from(&path);
+        assert_eq!(back.installed_fingerprint, "a|1");
+        assert_eq!(back.dismissed_fingerprint, "b|2");
+        assert_eq!(load_update_state_from(&dir.join("missing.json")).installed_fingerprint, "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

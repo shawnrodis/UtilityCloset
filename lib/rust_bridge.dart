@@ -178,15 +178,35 @@ class RustBridge {
   static Future<Map<String, dynamic>> resetDefaults() =>
       _isoNoArg('uc_reset_defaults');
 
-  static Future<Map<String, dynamic>> checkUpdate(String currentVersion) =>
-      _iso('uc_check_update', jsonEncode({'current_version': currentVersion}));
+  static Future<Map<String, dynamic>> checkUpdate(String currentVersion,
+          {bool manual = false}) =>
+      _iso('uc_check_update',
+          jsonEncode({'current_version': currentVersion, 'manual': manual}));
+
+  static Future<Map<String, dynamic>> dismissUpdate(String fingerprint) =>
+      _iso('uc_dismiss_update', jsonEncode({'fingerprint': fingerprint}));
+
+  static Future<Map<String, dynamic>> verifyDownload(String path,
+          String assetName, int assetSize, String assetDigest) =>
+      _iso(
+          'uc_verify_download',
+          jsonEncode({
+            'path': path,
+            'asset_name': assetName,
+            'asset_size': assetSize,
+            'asset_digest': assetDigest,
+          }));
 
   static Future<void> openBackupFolder() async {
     await _isoNoArg('uc_open_backup_folder');
   }
 
-  static Future<Map<String, dynamic>> launchInstaller(String path) async {
-    return await _iso('uc_launch_installer', jsonEncode({'path': path}));
+  static Future<Map<String, dynamic>> launchInstaller(String path,
+      {String fingerprint = '', bool silent = false}) async {
+    return await _iso(
+        'uc_launch_installer',
+        jsonEncode(
+            {'path': path, 'fingerprint': fingerprint, 'silent': silent}));
   }
 
   static String version() => _callNoArg('uc_version');

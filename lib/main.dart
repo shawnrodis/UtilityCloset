@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.1.7';
+const String appVersion = '1.2.0';
 const Color teal = Color(0xFF00808C);
 
 void main() {
@@ -123,6 +123,11 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _updateDismissed = false;
   bool _updateDownloading = false;
   double _updateProgress = 0;
+  // Manual fallback after a failed download/verify/launch: the
+  // downloaded installer (if any) and the releases page stay one
+  // click away instead of stranding the user.
+  String _updateFallbackInstaller = '';
+  String _updateFallbackPage = '';
   bool _busy = false;
   bool _started = false;
   final _shotKey = GlobalKey();
@@ -211,26 +216,36 @@ class _ClosetHomeState extends State<ClosetHome> {
     setState(() => _started = true);
   }
 
+  // Checked on every opening (silent) and from the sidebar button
+  // (manual). The Rust core compares the latest release version and
+  // the asset fingerprint (name|size|updated_at|digest) against the
+  // installed asset, so a same-version patched build is offered too.
+  // Dismissal is per asset: silent checks stay quiet for that exact
+  // asset, manual checks always show it.
   Future<void> _checkUpdates({bool silent = false}) async {
     if (!silent) setState(() => _updateStatus = 'Checking…');
     try {
-      final r = await RustBridge.checkUpdate(appVersion);
+      final r = await RustBridge.checkUpdate(appVersion, manual: !silent);
       if (r['available'] == true) {
         setState(() {
           _updateInfo = r;
           _updateDismissed = false;
-          _updateStatus = '';
+          _updateStatus = r['patch'] == true
+              ? 'Patched build available — same version, newer build.'
+              : '';
         });
-      } else if (r['status'] == 'up_to_date') {
+      } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
         setState(() {
           _updateInfo = null;
-          _updateStatus = "You're up to date (v$appVersion).";
+          if (!silent) {
+            _updateStatus = r['status'] == 'older'
+                ? 'Latest release is v${r['latest_version']}, older than your v$appVersion — no downgrade offered.'
+                : "You're up to date (v$appVersion).";
+          }
         });
-      } else {
-        if (!silent) {
-          setState(() =>
-              _updateStatus = "Couldn't reach GitHub — check your connection and try again.");
-        }
+      } else if (!silent) {
+        setState(() =>
+            _updateStatus = "Couldn't reach GitHub — check your connection and try again.");
       }
     } catch (_) {
       if (!silent) {
@@ -240,49 +255,112 @@ class _ClosetHomeState extends State<ClosetHome> {
     }
   }
 
+  Future<void> _dismissUpdate() async {
+    final fp = (_updateInfo?['fingerprint'] ?? '').toString();
+    setState(() => _updateDismissed = true);
+    if (fp.isNotEmpty) {
+      try {
+        await RustBridge.dismissUpdate(fp);
+      } catch (_) {
+        // Dismissal persistence is best-effort; the banner is
+        // already hidden for this session either way.
+      }
+    }
+  }
+
+  Future<void> _openReleasesPage() async {
+    final url = _updateFallbackPage.isNotEmpty
+        ? _updateFallbackPage
+        : 'https://github.com/shawnrodis/UtilityCloset/releases/latest';
+    try {
+      await Process.start('rundll32', ['url.dll,FileProtocolHandler', url]);
+    } catch (_) {
+      setState(() => _updateStatus = 'Open $url in your browser to update manually.');
+    }
+  }
+
+  Future<void> _runFallbackInstaller() async {
+    if (_updateFallbackInstaller.isEmpty) return;
+    final fp = (_updateInfo?['fingerprint'] ?? '').toString();
+    final launched = await RustBridge.launchInstaller(
+        _updateFallbackInstaller,
+        fingerprint: fp,
+        silent: false);
+    if (launched['ok'] == true) exit(0);
+    setState(() => _updateStatus =
+        'Could not launch the installer — run ${_updateFallbackInstaller} yourself, or use the releases page.');
+  }
+
   Future<void> _downloadAndInstallUpdate(
       [Map<String, dynamic>? explicitInfo]) async {
     final info = explicitInfo ?? _updateInfo;
     if (info == null) return;
     final url = (info['asset_url'] ?? '').toString();
     final name = (info['asset_name'] ?? '').toString();
+    final version = (info['version'] ?? '').toString();
     if (url.isEmpty || name.isEmpty) return;
+    // Exact asset name for this release, checked before downloading
+    // (and again by the Rust verifier before anything runs).
+    if (version.isNotEmpty && name != 'UtilityCloset-Setup-v$version.exe') {
+      setState(() {
+        _updateStatus =
+            'Unexpected update file name "$name" — refusing to download it. Use the releases page instead.';
+        _updateFallbackPage =
+            'https://github.com/shawnrodis/UtilityCloset/releases/latest';
+      });
+      return;
+    }
     setState(() {
       _updateDownloading = true;
       _updateProgress = 0;
+      _updateFallbackInstaller = '';
+      _updateFallbackPage = '';
     });
+    File? dest;
     try {
       final req = await http.Client().send(http.Request('GET', Uri.parse(url)));
       if (req.statusCode != 200) throw StateError('HTTP ${req.statusCode}');
       final total = req.contentLength ?? (info['asset_size'] as int? ?? 0);
-      final chunks = <int>[];
+      dest = File('${Directory.systemTemp.path}\\$name');
+      final sink = dest.openWrite();
       var got = 0;
       await for (final chunk in req.stream) {
-        chunks.addAll(chunk);
+        sink.add(chunk);
         got += chunk.length;
         if (total > 0) setState(() => _updateProgress = got / total);
       }
-      // Verify before launching: a redirect/error page or truncated file
-      // must never be run as an installer, and must never exit the app.
-      if (chunks.isEmpty ||
-          chunks.length < 2 ||
-          chunks[0] != 0x4D ||
-          chunks[1] != 0x5A ||
-          (total > 0 && got != total)) {
-        throw StateError('Download verification failed');
+      await sink.close();
+      // Verify before launching: exact name, size, MZ header, and
+      // SHA-256 against GitHub's digest. A redirect/error page or a
+      // truncated/tampered file must never be run as an installer,
+      // and must never exit the app.
+      final verified = await RustBridge.verifyDownload(
+        dest.path,
+        name,
+        (info['asset_size'] as int?) ?? total,
+        (info['asset_digest'] ?? '').toString(),
+      );
+      if (verified['ok'] != true) {
+        throw StateError(
+            (verified['error'] ?? 'Download verification failed').toString());
       }
-      final dest = File('${Directory.systemTemp.path}\\$name');
-      await dest.writeAsBytes(chunks);
-      setState(() => _updateStatus = 'Downloaded $name — launching installer…');
-      final launched = await RustBridge.launchInstaller(dest.path);
+      setState(() =>
+          _updateStatus = 'Verified $name — installing silently, Utility Closet will relaunch…');
+      final launched = await RustBridge.launchInstaller(dest.path,
+          fingerprint: (info['fingerprint'] ?? '').toString(), silent: true);
       if (launched['ok'] != true) throw StateError('Installer launch failed');
-      // The launcher waits 2s before running the installer, so the app
-      // is fully closed before the installer tries to replace it.
+      // The helper waits 2s, installs silently (interactive fallback
+      // if that fails), records the asset fingerprint, and relaunches.
       exit(0);
-    } catch (_) {
+    } catch (e) {
       setState(() {
         _updateDownloading = false;
-        _updateStatus = 'Download failed — check your connection and try again.';
+        _updateStatus =
+            'Update failed ($e). You can run the downloaded installer yourself or grab it from the releases page.';
+        _updateFallbackInstaller = dest?.path ?? '';
+        _updateFallbackPage =
+            (info['page_url'] ?? 'https://github.com/shawnrodis/UtilityCloset/releases/latest')
+                .toString();
       });
     }
   }
@@ -348,11 +426,19 @@ class _ClosetHomeState extends State<ClosetHome> {
       setState(() => _updateStatus = _versionNewer(tag, appVersion)
           ? 'Installing v$tag (you have v$appVersion) — downloading…'
           : 'Reinstalling v$tag over this copy — downloading…');
+      final size = (asset['size'] as int?) ?? 0;
+      final updatedAt = (asset['updated_at'] as String?) ?? '';
+      final digest = (asset['digest'] as String?) ?? '';
       await _downloadAndInstallUpdate({
         'version': tag,
         'asset_url': assetUrl,
         'asset_name': expected,
-        'asset_size': (asset['size'] as int?) ?? 0,
+        'asset_size': size,
+        'asset_updated_at': updatedAt,
+        'asset_digest': digest,
+        'fingerprint': '$expected|$size|$updatedAt|$digest',
+        'page_url': (body['html_url'] as String?) ??
+            'https://github.com/shawnrodis/UtilityCloset/releases/latest',
       });
     } catch (e) {
       setState(() => _updateStatus = 'Could not prepare reinstall: $e');
@@ -810,6 +896,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             '• Windows Annoyances Reset to defaults\n'
             '• Microsoft Copilot enable/disable toggle (off uninstalls the app, on reinstalls it)\n'
             '• Backup & restore (drives, printers, monitor layout) to Documents\\Utility Closet\n'
+            '• Auto-update on opening (new versions and same-version patched builds), verified download, silent install + relaunch\n'
             '• Sidebar navigation + Overview dashboard',
           ),
         ),
@@ -1326,6 +1413,20 @@ class _ClosetHomeState extends State<ClosetHome> {
                       padding: const EdgeInsets.all(12),
                       child: Text(_updateStatus),
                     ),
+                  if (_updateFallbackInstaller.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: ElevatedButton(
+                          onPressed: _runFallbackInstaller,
+                          child: const Text('Run installer manually')),
+                    ),
+                  if (_updateFallbackPage.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                      child: ElevatedButton(
+                          onPressed: _openReleasesPage,
+                          child: const Text('Open releases page')),
+                    ),
                   const Divider(),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1379,7 +1480,9 @@ class _ClosetHomeState extends State<ClosetHome> {
                         child: Row(children: [
                           Expanded(
                             child: Text(
-                                'Update available: v${_updateInfo!['version']} (you have v$appVersion)',
+                                _updateInfo!['patch'] == true
+                                    ? 'Patched build available: v${_updateInfo!['version']} (same version, newer build)'
+                                    : 'Update available: v${_updateInfo!['version']} (you have v$appVersion)',
                                 style: const TextStyle(
                                     fontWeight: FontWeight.bold)),
                           ),
@@ -1388,12 +1491,11 @@ class _ClosetHomeState extends State<ClosetHome> {
                                 'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%')
                           else
                             ElevatedButton(
-                                onPressed: _downloadAndInstallUpdate,
-                                child: const Text('Download & Install')),
+                                onPressed: () => _downloadAndInstallUpdate(),
+                                child: const Text('Update now')),
                           const SizedBox(width: 8),
                           TextButton(
-                              onPressed: () => setState(
-                                  () => _updateDismissed = true),
+                              onPressed: _dismissUpdate,
                               child: const Text('Dismiss')),
                         ]),
                       ),
