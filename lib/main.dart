@@ -1891,7 +1891,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       SizedBox(
         height: (MediaQuery.of(context).size.height /
                     _currentScale(context) -
-                110)
+                145)
             .clamp(200.0, 4000.0),
         child: SingleChildScrollView(
           child: SelectableText(_log,
