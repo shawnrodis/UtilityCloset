@@ -642,6 +642,9 @@ fn get_states_value() -> serde_json::Value {
         "copilot_enabled": is_copilot_enabled(),
         "copilot_app_installed": is_copilot_app_installed(),
         "classic_context_menu": is_classic_context_menu(),
+        "start_with_windows": is_start_with_windows(),
+        "close_to_tray": intended_states().get("close_to_tray").copied().unwrap_or(false),
+        "tray_active": TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
         "dark_mode": is_dark_mode(),
         "backup_dir": backup_dir().to_string_lossy(),
         "backup_file_path": backup_file_path().to_string_lossy(),
@@ -2049,13 +2052,187 @@ fn repin_copilot_to_taskbar() -> &'static str {
 // toggle is supposed to hold, not just its read switch.
 // ---------------------------------------------------------------------------
 
-const INTENDED_KEYS: [(&str, &str); 6] = [
+
+// ---------------------------------------------------------------------------
+// Resident tray mode: tray icon (right-click Open/Quit, click opens),
+// close-minimizes-to-tray, start-with-Windows, tray promotion watcher.
+// Native Win32 via raw FFI so no extra crates/plugins are needed.
+// ---------------------------------------------------------------------------
+static TRAY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRAY_EVENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // 1=open 2=quit
+static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ORIG_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn current_exe_path() -> String {
+    std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+}
+fn start_command() -> String { format!("\"{}\" --tray", current_exe_path()) }
+fn is_start_with_windows() -> bool {
+    reg_sz(RUN_KEY, "UtilityCloset").map(|v| v.trim().trim_matches('"').to_lowercase().contains("--tray")).unwrap_or(false)
+}
+fn apply_start_with_windows(on: bool) -> bool {
+    if on {
+        reg_add(RUN_KEY, "UtilityCloset", "REG_SZ", &start_command())
+            && reg_sz(RUN_KEY, "UtilityCloset").as_deref() == Some(start_command().as_str())
+    } else {
+        let _ = new_cmd("reg").args(["delete", RUN_KEY, "/v", "UtilityCloset", "/f"]).output();
+        reg_sz(RUN_KEY, "UtilityCloset").is_none()
+    }
+}
+fn apply_close_to_tray(on: bool) -> bool {
+    CLOSE_TO_TRAY.store(on, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+/// Watcher tick: re-promote any tray icon registered since last tick.
+fn watch_tray_json() -> serde_json::Value {
+    if !is_show_all_tray_icons() {
+        return serde_json::json!({"ok": true, "promoted_now": 0, "log": []});
+    }
+    let (total, promoted) = tray_promotion_counts();
+    if total == 0 || promoted >= total {
+        return serde_json::json!({"ok": true, "promoted_now": 0, "total": total, "promoted": promoted, "log": []});
+    }
+    let ok = apply_tray_promotion(true);
+    let (total2, promoted2) = tray_promotion_counts();
+    serde_json::json!({
+        "ok": ok, "promoted_now": promoted2.saturating_sub(promoted),
+        "total": total2, "promoted": promoted2,
+        "log": [format!("Tray watcher: promoted {} newly-registered tray icon(s) ({promoted2} of {total2} now shown).", promoted2.saturating_sub(promoted))],
+    })
+}
+
+#[cfg(windows)]
+mod tray_win {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
+    type Hwnd = *mut core::ffi::c_void;
+    #[repr(C)]
+    struct WndClassW { style: u32, wnd_proc: Option<unsafe extern "system" fn(Hwnd,u32,usize,isize)->isize>, cls_extra: i32, wnd_extra: i32, instance: Hwnd, icon: Hwnd, cursor: Hwnd, background: Hwnd, menu_name: *const u16, class_name: *const u16 }
+    #[repr(C)]
+    struct Msg { hwnd: Hwnd, message: u32, wparam: usize, lparam: isize, time: u32, x: i32, y: i32 }
+    #[repr(C)]
+    struct NotifyIconDataW { cb_size: u32, hwnd: Hwnd, id: u32, flags: u32, callback: u32, icon: Hwnd, tip: [u16;128], state: u32, state_mask: u32, info: [u16;256], timeout_or_version: u32, info_title: [u16;64], info_flags: u32, guid: [u8;16], balloon_icon: Hwnd }
+    #[repr(C)]
+    struct Point { x: i32, y: i32 }
+    #[link(name="user32")]
+    extern "system" {
+        fn RegisterClassW(c: *const WndClassW) -> u16;
+        fn CreateWindowExW(ex:u32, cls:*const u16, name:*const u16, style:u32, x:i32,y:i32,w:i32,h:i32, parent:Hwnd, menu:Hwnd, inst:Hwnd, param:*mut core::ffi::c_void) -> Hwnd;
+        fn DefWindowProcW(h:Hwnd,m:u32,w:usize,l:isize)->isize;
+        fn GetMessageW(m:*mut Msg,h:Hwnd,min:u32,max:u32)->i32;
+        fn TranslateMessage(m:*const Msg)->i32;
+        fn DispatchMessageW(m:*const Msg)->isize;
+        fn ShowWindow(h:Hwnd,cmd:i32)->i32;
+        fn SetForegroundWindow(h:Hwnd)->i32;
+        fn FindWindowW(cls:*const u16,name:*const u16)->Hwnd;
+        fn SetWindowLongPtrW(h:Hwnd,idx:i32,val:isize)->isize;
+        fn CallWindowProcW(prev:isize,h:Hwnd,m:u32,w:usize,l:isize)->isize;
+        fn CreatePopupMenu()->Hwnd;
+        fn AppendMenuW(menu:Hwnd,flags:u32,id:usize,item:*const u16)->i32;
+        fn TrackPopupMenu(menu:Hwnd,flags:u32,x:i32,y:i32,res:i32,h:Hwnd,rect:*const core::ffi::c_void)->i32;
+        fn DestroyMenu(menu:Hwnd)->i32;
+        fn GetCursorPos(p:*mut Point)->i32;
+        fn PostMessageW(h:Hwnd,m:u32,w:usize,l:isize)->i32;
+    }
+    #[link(name="shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(msg:u32,data:*mut NotifyIconDataW)->i32;
+        fn ExtractIconExW(file:*const u16,index:i32,large:*mut Hwnd,small:*mut Hwnd,count:u32)->u32;
+    }
+    #[link(name="kernel32")]
+    extern "system" { fn GetModuleHandleW(name:*const u16)->Hwnd; }
+    fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
+    const WM_TRAY:u32=0x8000+1; const WM_CLOSE:u32=0x0010;
+    unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
+        if m==WM_CLOSE && CLOSE_TO_TRAY.load(Ordering::SeqCst) && TRAY_ACTIVE.load(Ordering::SeqCst){
+            ShowWindow(h,0); return 0;
+        }
+        CallWindowProcW(ORIG_WNDPROC.load(Ordering::SeqCst) as isize,h,m,w,l)
+    }
+    unsafe fn show_main(){
+        let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd;
+        if !h.is_null(){ ShowWindow(h,9); SetForegroundWindow(h); }
+        TRAY_EVENT.store(1,Ordering::SeqCst);
+    }
+    unsafe extern "system" fn tray_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
+        if m==WM_TRAY{
+            let ev=(l as u32)&0xffff;
+            if ev==0x0205 { // WM_RBUTTONUP
+                let menu=CreatePopupMenu();
+                AppendMenuW(menu,0,1,wide("Open Utility Closet").as_ptr());
+                AppendMenuW(menu,0x800,0,std::ptr::null());
+                AppendMenuW(menu,0,2,wide("Quit").as_ptr());
+                let mut pt=Point{x:0,y:0}; GetCursorPos(&mut pt);
+                SetForegroundWindow(h);
+                let cmd=TrackPopupMenu(menu,0x0100|0x0002,pt.x,pt.y,0,h,std::ptr::null());
+                DestroyMenu(menu);
+                if cmd==1{ show_main(); } else if cmd==2{ TRAY_EVENT.store(2,Ordering::SeqCst); }
+                PostMessageW(h,0,0,0);
+            } else if ev==0x0202 || ev==0x0203 { // LBUTTONUP / DBLCLK
+                show_main();
+            }
+            return 0;
+        }
+        DefWindowProcW(h,m,w,l)
+    }
+    pub fn start(close_to_tray:bool, hide:bool)->bool{
+        CLOSE_TO_TRAY.store(close_to_tray,Ordering::SeqCst);
+        if TRAY_ACTIVE.swap(true,Ordering::SeqCst){
+            if hide{ unsafe{ let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd; if !h.is_null(){ShowWindow(h,0);} } }
+            return true;
+        }
+        std::thread::spawn(move||unsafe{
+            // Find + subclass the Flutter main window.
+            for _ in 0..50{
+                let h=FindWindowW(std::ptr::null(),wide("Utility Closet").as_ptr());
+                if !h.is_null(){
+                    MAIN_HWND.store(h as usize,Ordering::SeqCst);
+                    let prev=SetWindowLongPtrW(h,-4,subclass_proc as usize as isize);
+                    ORIG_WNDPROC.store(prev as usize,Ordering::SeqCst);
+                    if hide{ ShowWindow(h,0); }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            let cls=wide("UtilityClosetTray");
+            let wc=WndClassW{style:0,wnd_proc:Some(tray_proc),cls_extra:0,wnd_extra:0,instance:GetModuleHandleW(std::ptr::null()),icon:std::ptr::null_mut(),cursor:std::ptr::null_mut(),background:std::ptr::null_mut(),menu_name:std::ptr::null(),class_name:cls.as_ptr()};
+            RegisterClassW(&wc);
+            let hwnd=CreateWindowExW(0,cls.as_ptr(),wide("Utility Closet Tray").as_ptr(),0,0,0,0,0,(-3isize) as Hwnd,std::ptr::null_mut(),GetModuleHandleW(std::ptr::null()),std::ptr::null_mut());
+            if hwnd.is_null(){ TRAY_ACTIVE.store(false,Ordering::SeqCst); return; }
+            let mut icon:Hwnd=std::ptr::null_mut();
+            ExtractIconExW(wide(&current_exe_path()).as_ptr(),0,std::ptr::null_mut(),&mut icon,1);
+            let mut data:NotifyIconDataW=std::mem::zeroed();
+            data.cb_size=std::mem::size_of::<NotifyIconDataW>() as u32;
+            data.hwnd=hwnd; data.id=1; data.flags=0x1|0x2|0x4; data.callback=WM_TRAY; data.icon=icon;
+            for (i,c) in wide("Utility Closet").iter().take(127).enumerate(){ data.tip[i]=*c; }
+            Shell_NotifyIconW(0,&mut data);
+            let mut msg:Msg=std::mem::zeroed();
+            while GetMessageW(&mut msg,std::ptr::null_mut(),0,0)>0{
+                TranslateMessage(&msg); DispatchMessageW(&msg);
+            }
+            Shell_NotifyIconW(2,&mut data);
+        });
+        true
+    }
+    pub fn hide_main(){ unsafe{ let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd; if !h.is_null(){ShowWindow(h,0);} } }
+}
+#[cfg(not(windows))]
+mod tray_win { pub fn start(_c:bool,_h:bool)->bool{false} pub fn hide_main(){} }
+
+const INTENDED_KEYS: [(&str, &str); 8] = [
     ("forced_shutdown", "IntendedForcedShutdown"),
     ("instant_close_frozen", "IntendedInstantCloseFrozen"),
     ("welcome_experience_on", "IntendedWelcomeExperience"),
     ("show_all_tray_icons", "IntendedShowAllTrayIcons"),
     ("copilot_enabled", "IntendedCopilotEnabled"),
     ("classic_context_menu", "IntendedClassicContextMenu"),
+    ("start_with_windows", "IntendedStartWithWindows"),
+    ("close_to_tray", "IntendedCloseToTray"),
 ];
 
 fn parse_intended_text(text: &str) -> std::collections::HashMap<String, bool> {
@@ -2143,10 +2320,13 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let tray = want("show_all_tray_icons", false);
     let copilot = want("copilot_enabled", true);
     let classic = want("classic_context_menu", false);
+    let start_win = want("start_with_windows", false);
+    let close_tray = want("close_to_tray", false);
     record_intended(&[
         ("forced_shutdown", forced), ("instant_close_frozen", instant),
         ("welcome_experience_on", welcome), ("show_all_tray_icons", tray),
         ("copilot_enabled", copilot), ("classic_context_menu", classic),
+        ("start_with_windows", start_win), ("close_to_tray", close_tray),
     ]);
 
     // Forced + instant share the Desktop timeouts; expected values
@@ -2216,7 +2396,21 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
             else { "Classic-menu key absent (Windows 11 menu)".into() }),
     ]);
 
-    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item];
+    let run_val = reg_sz(RUN_KEY, "UtilityCloset");
+    let start_item = audit_item("start_with_windows", "Start with Windows (minimized to tray)", start_win, is_start_with_windows(), vec![
+        check("Run entry", is_start_with_windows() == start_win,
+            format!("HKCU Run UtilityCloset = {} (expected {})", run_val.as_deref().unwrap_or("missing"), if start_win { start_command() } else { "missing".into() })),
+        check("Tray icon", !start_win || TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
+            if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) { "Tray icon active".into() } else { "Tray icon not active this session".into() }),
+    ]);
+    let close_item = audit_item("close_to_tray", "Close minimizes to tray", close_tray,
+        CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst), vec![
+        check("Close behaviour", CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst) == close_tray,
+            if close_tray { "X hides to tray; Quit from tray icon".into() } else { "X quits normally".into() }),
+        check("Tray icon", !close_tray || TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
+            if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) { "Tray icon active".into() } else { "Tray icon not active this session".into() }),
+    ]);
+    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item, start_item, close_item];
     let drifted: Vec<String> = items.iter()
         .filter(|i| i["ok"].as_bool() != Some(true))
         .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
@@ -2277,10 +2471,13 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     } else {
         log.push("Failed to reset the classic context menu — that toggle was left unchanged.".to_string());
     }
+    let _ = apply_start_with_windows(false);
+    apply_close_to_tray(false);
     record_intended(&[
         ("forced_shutdown", false), ("instant_close_frozen", false),
         ("welcome_experience_on", true), ("show_all_tray_icons", false),
         ("copilot_enabled", true), ("classic_context_menu", false),
+        ("start_with_windows", false), ("close_to_tray", false),
     ]);
     let states = get_states_value();
     let explorer_restart_needed = tray_before != states["show_all_tray_icons"].as_bool().unwrap_or(false)
@@ -2971,6 +3168,39 @@ pub extern "C" fn uc_apply_classic_context_menu(input: *const c_char) -> *mut c_
     ))
 }
 
+#[no_mangle]
+pub extern "C" fn uc_apply_start_with_windows(input: *const c_char) -> *mut c_char {
+    let on = parse_bool_input(&cstr_to_string(input));
+    json_ptr(apply_toggle_json("start_with_windows", on, apply_start_with_windows,
+        "Start with Windows ON: Utility Closet will boot minimized to the tray.",
+        "Start with Windows OFF: no longer starts at sign-in.",
+        "Failed to change the start-with-Windows setting — the toggle was left unchanged."))
+}
+#[no_mangle]
+pub extern "C" fn uc_apply_close_to_tray(input: *const c_char) -> *mut c_char {
+    let on = parse_bool_input(&cstr_to_string(input));
+    json_ptr(apply_toggle_json("close_to_tray", on, apply_close_to_tray,
+        "Close minimizes to tray ON: X hides the window; right-click the tray icon to Open or Quit.",
+        "Close minimizes to tray OFF: X quits normally.",
+        "Failed to change the close-to-tray setting."))
+}
+#[no_mangle]
+pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
+    let v: serde_json::Value = serde_json::from_str(&cstr_to_string(input)).unwrap_or_default();
+    let close = v.get("close_to_tray").and_then(|x| x.as_bool()).unwrap_or(false);
+    let hide = v.get("hide").and_then(|x| x.as_bool()).unwrap_or(false);
+    let ok = tray_win::start(close, hide);
+    json_ptr(serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit)."} else {"Tray icon could not be created."}]}))
+}
+#[no_mangle]
+pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
+    let ev = TRAY_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    json_ptr(serde_json::json!({"event": match ev {1=>"open",2=>"quit",_=>""}}))
+}
+#[no_mangle]
+pub extern "C" fn uc_watch_tray(_input: *const c_char) -> *mut c_char {
+    json_ptr(watch_tray_json())
+}
 #[no_mangle]
 pub extern "C" fn uc_uninstall_copilot_app(_input: *const c_char) -> *mut c_char {
     let message = uninstall_copilot_app();

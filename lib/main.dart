@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.2.2';
+const String appVersion = '1.2.3';
 const Color teal = Color(0xFF00808C);
 
 // Fit-to-window scaling: everything stays visible at any window
@@ -46,7 +46,7 @@ const Color teal = Color(0xFF00808C);
 // ceiling 160% stops ballooning on a huge monitor. Cards stretch
 // full width and keep their natural height stacked at the top.
 const double designWidth = 1040;
-const double designHeight = 1000;
+const double designHeight = 1240;
 
 double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
@@ -54,7 +54,9 @@ double uiScaleForSize(double width, double height) {
   return (wScale < hScale ? wScale : hScale).clamp(0.45, 1.6);
 }
 
-void main() {
+bool startMinimizedToTray = false;
+void main(List<String> args) {
+  startMinimizedToTray = args.contains('--tray');
   runApp(const UtilityClosetApp());
 }
 
@@ -137,6 +139,10 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _trayAll = false;
   bool _copilot = true;
   bool _classicMenu = false;
+  bool _startWithWindows = false;
+  bool _closeToTray = false;
+  Timer? _trayPoll;
+  Timer? _watchTimer;
   String _backupPath = '';
   String _log = '';
   String _updateStatus = '';
@@ -205,6 +211,8 @@ class _ClosetHomeState extends State<ClosetHome> {
         _trayAll = states['show_all_tray_icons'] == true;
         _copilot = states['copilot_enabled'] != false;
         _classicMenu = states['classic_context_menu'] == true;
+        _startWithWindows = states['start_with_windows'] == true;
+        _closeToTray = states['close_to_tray'] == true;
         _backupPath = (states['backup_file_path'] ?? '').toString();
         _drives = drives;
       });
@@ -234,12 +242,67 @@ class _ClosetHomeState extends State<ClosetHome> {
         });
       }
       _logLine('Utility Closet started (running as Administrator).');
+      await _initTray();
       _checkUpdates(silent: true);
     } catch (e) {
       _logLine('Startup failed: $e');
     }
     setState(() => _started = true);
   }
+
+  Future<void> _initTray() async {
+    try {
+      final r = await RustBridge.trayStart(
+          closeToTray: _closeToTray, hide: startMinimizedToTray);
+      _logLines(r['log']);
+      if (startMinimizedToTray) {
+        _logLine('Started minimized to tray (--tray).');
+      }
+    } catch (e) {
+      _logLine('ERROR: tray icon failed to start: $e');
+    }
+    _trayPoll?.cancel();
+    _trayPoll = Timer.periodic(const Duration(milliseconds: 700), (_) async {
+      try {
+        final r = await RustBridge.trayPoll();
+        if (r['event'] == 'quit') exit(0);
+      } catch (_) {}
+    });
+    _watchTimer?.cancel();
+    _watchTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+      if (!_trayAll) return;
+      try {
+        final r = await RustBridge.watchTray();
+        _logLines(r['log']);
+      } catch (_) {}
+    });
+  }
+
+  Future<void> _toggleStartWithWindows(bool on) => _runBusy(() async {
+        _ownDialog();
+        _setProgress('Start with Windows: applying…', 0.5);
+        final r = await RustBridge.applyStartWithWindows(on);
+        _logLines(r['log']);
+        if (r['ok'] == true) {
+          setState(() => _startWithWindows = on);
+        } else {
+          await _surfaceFailure('Start with Windows failed',
+              'The HKCU Run entry could not be ${on ? 'created' : 'removed'}, so the toggle was left unchanged. Check the Log for detail.');
+        }
+      }, label: 'Start with Windows');
+
+  Future<void> _toggleCloseToTray(bool on) => _runBusy(() async {
+        _ownDialog();
+        _setProgress('Close minimizes to tray: applying…', 0.5);
+        final r = await RustBridge.applyCloseToTray(on);
+        _logLines(r['log']);
+        if (r['ok'] == true) {
+          setState(() => _closeToTray = on);
+        } else {
+          await _surfaceFailure('Close to tray failed',
+              'The setting could not be applied, so the toggle was left unchanged.');
+        }
+      }, label: 'Close minimizes to tray');
 
   // Checked on every opening (silent) and from the sidebar button
   // (manual). The Rust core compares the latest release version and
@@ -1168,6 +1231,8 @@ class _ClosetHomeState extends State<ClosetHome> {
           _trayAll = s['show_all_tray_icons'] == true;
           _copilot = s['copilot_enabled'] != false;
           _classicMenu = s['classic_context_menu'] == true;
+          _startWithWindows = s['start_with_windows'] == true;
+          _closeToTray = s['close_to_tray'] == true;
         });
         if (beforeTray != _trayAll || beforeCopilot != _copilot || beforeClassic != _classicMenu) {
           _logLine('Restarting Explorer so the taskbar picks up the reset (the taskbar will briefly disappear and come back).');
@@ -1194,6 +1259,8 @@ class _ClosetHomeState extends State<ClosetHome> {
         'show_all_tray_icons': _trayAll,
         'copilot_enabled': _copilot,
         'classic_context_menu': _classicMenu,
+        'start_with_windows': _startWithWindows,
+        'close_to_tray': _closeToTray,
       });
       _setProgress('Audit: checking Copilot app/pin and tray icons…', 0.8);
     }, label: 'Audit');
@@ -1213,6 +1280,8 @@ class _ClosetHomeState extends State<ClosetHome> {
           case 'show_all_tray_icons': _trayAll = intended; break;
           case 'copilot_enabled': _copilot = intended; break;
           case 'classic_context_menu': _classicMenu = intended; break;
+          case 'start_with_windows': _startWithWindows = intended; break;
+          case 'close_to_tray': _closeToTray = intended; break;
         }
       }
     });
@@ -1277,6 +1346,8 @@ class _ClosetHomeState extends State<ClosetHome> {
     if (drifted.contains('show_all_tray_icons')) await _toggleTray(_trayAll);
     if (drifted.contains('copilot_enabled')) await _toggleCopilot(_copilot);
     if (drifted.contains('classic_context_menu')) await _toggleClassicMenu(_classicMenu);
+    if (drifted.contains('start_with_windows')) await _toggleStartWithWindows(_startWithWindows);
+    if (drifted.contains('close_to_tray')) await _toggleCloseToTray(_closeToTray);
     await _audit(afterReapply: true);
   }
 
@@ -1722,7 +1793,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _trayAll,
         'Every tray icon stays visible, none hidden in the overflow menu. Restarts Explorer.',
         'Stops Windows hiding system-tray icons in the overflow menu behind the up-arrow, so every notification-area icon stays visible on the taskbar. Applying this restarts Explorer — the taskbar will briefly disappear and come back.',
-        'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; flip the toggle off and on to promote that one too. Turning it off clears promotion for all apps.',
+        'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; while Utility Closet is resident (tray icon present) the watcher re-promotes new icons every minute. Turning it off clears promotion for all apps.',
         _toggleTray,
       ),
       _toggleRow(
@@ -1740,6 +1811,22 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Windows 11 hides the real right-click menu behind "Show more options" unless you Shift+right-click. With this on, right-click shows the full classic menu directly. Turning it off brings the Windows 11 menu back. Either way you will be asked whether to restart Explorer so it takes effect.',
         'Note: this is per-user and fully reversible. A major Windows update could reset it, in which case just flip the toggle again.',
         _toggleClassicMenu,
+      ),
+      _toggleRow(
+        'Start with Windows (minimized to tray)',
+        _startWithWindows,
+        'Boots with Windows, hidden in the tray. Click the tray icon to open.',
+        'Adds a per-user Run entry that launches Utility Closet with --tray at sign-in, so it starts minimized to the system tray instead of opening a window. Right-click the tray icon for Open / Quit. Turning this off removes the Run entry. Note: the app runs as Administrator, so Windows may show a UAC prompt at sign-in.',
+        null,
+        _toggleStartWithWindows,
+      ),
+      _toggleRow(
+        'Close minimizes to tray',
+        _closeToTray,
+        'X hides the window instead of quitting. Quit from the tray icon.',
+        'With this on, clicking X minimizes Utility Closet to the system tray and it keeps running in the background (including the tray-icon watcher). Right-click the tray icon and choose Open to bring it back, or Quit to exit fully. With this off, X quits normally.',
+        null,
+        _toggleCloseToTray,
       ),
       Row(children: [
         ElevatedButton(

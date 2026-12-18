@@ -32,6 +32,17 @@ desktop shortcuts and an uninstaller.
   <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
+## What's new in v1.2.3
+
+Resident tray mode: a tray icon is always present while the app
+runs (click to open, right-click for Open / Quit). Two new
+checkboxes under Windows Annoyances: "Start with Windows
+(minimized to tray)" boots it hidden in the tray at sign-in, and
+"Close minimizes to tray" makes X hide the window instead of
+quitting. While resident, a watcher re-promotes newly registered
+tray icons every minute so "Always show all tray icons" stays in
+effect for apps that appear later. Audit covers both new toggles.
+
 ## What's new in v1.2.2
 
 Audit button under Windows Annoyances: checks every checked toggle

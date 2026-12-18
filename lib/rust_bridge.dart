@@ -169,6 +169,16 @@ class RustBridge {
   static Future<Map<String, dynamic>> applyClassicMenu(bool on) =>
       _iso('uc_apply_classic_context_menu', jsonEncode({'on': on}));
 
+  static Future<Map<String, dynamic>> applyStartWithWindows(bool on) =>
+      _iso('uc_apply_start_with_windows', jsonEncode({'on': on}));
+  static Future<Map<String, dynamic>> applyCloseToTray(bool on) =>
+      _iso('uc_apply_close_to_tray', jsonEncode({'on': on}));
+  static Future<Map<String, dynamic>> trayStart(
+          {required bool closeToTray, required bool hide}) =>
+      _iso('uc_tray_start',
+          jsonEncode({'close_to_tray': closeToTray, 'hide': hide}));
+  static Future<Map<String, dynamic>> trayPoll() => _isoNoArg('uc_tray_poll');
+  static Future<Map<String, dynamic>> watchTray() => _isoNoArg('uc_watch_tray');
   static Future<Map<String, dynamic>> uninstallCopilot() =>
       _isoNoArg('uc_uninstall_copilot_app');
 
