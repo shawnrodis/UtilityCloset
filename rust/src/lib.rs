@@ -2273,7 +2273,26 @@ fn reg_dword(key: &str, name: &str) -> Option<u32> {
 }
 
 fn reg_sz(key: &str, name: &str) -> Option<String> {
-    reg_value_last(key, name)
+    parse_reg_sz(&reg_query(key, name).ok()?, name)
+}
+
+/// Full string value from `reg query` output. Values can contain
+/// spaces (e.g. the Start-with-Windows command
+/// `"C:\Program Files\...\utility_closet_flutter.exe" --tray`), so
+/// taking the last whitespace token returns just `--tray` and the
+/// read-back check in apply_start_with_windows never matched —
+/// the Run entry was written but the toggle reported failure.
+fn parse_reg_sz(text: &str, name: &str) -> Option<String> {
+    let line = text.lines().find(|l| l.contains(name))?;
+    for ty in ["REG_EXPAND_SZ", "REG_SZ"] {
+        if let Some(idx) = line.find(ty) {
+            let v = line[idx + ty.len()..].trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 type AuditCheck = (String, bool, String);
@@ -3579,6 +3598,16 @@ mod tests {
         assert_eq!(back.dismissed_fingerprint, "b|2");
         assert_eq!(load_update_state_from(&dir.join("missing.json")).installed_fingerprint, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_reg_sz_keeps_spaces() {
+        let text = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    UtilityCloset    REG_SZ    \"C:\\Program Files\\UtilityCloset\\utility_closet_flutter.exe\" --tray\r\n";
+        assert_eq!(
+            parse_reg_sz(text, "UtilityCloset").as_deref(),
+            Some("\"C:\\Program Files\\UtilityCloset\\utility_closet_flutter.exe\" --tray")
+        );
+        assert_eq!(parse_reg_sz(text, "Missing"), None);
     }
 
     #[test]
