@@ -43,6 +43,13 @@ quitting. While resident, a watcher re-promotes newly registered
 tray icons every minute so "Always show all tray icons" stays in
 effect for apps that appear later. Audit covers both new toggles.
 
+Patched 2026-12-18: layout rework so maximized windows are not
+mostly empty — sections use two columns where wide (Overview,
+Backup, Repairs, and the Annoyances toggles), the printer list
+and Log fill the window height, and the UI scales up larger.
+Everything stays visible at any window size, same scale on
+every tab.
+
 ## What's new in v1.2.2
 
 Audit button under Windows Annoyances: checks every checked toggle

@@ -35,16 +35,16 @@ Future<void> goToTab(WidgetTester tester, String label) async {
 void main() {
   test('uniform fit-to-window scale from window size alone', () {
     // Design size (tallest section) = 100%.
-    expect(uiScaleForSize(1040, 1240), 1.0);
+    expect(uiScaleForSize(1040, 820), 1.0);
     // Maximized: height is the limiter, grows past 100%.
-    expect(uiScaleForSize(2560, 1440), closeTo(1440 / 1240, 0.001));
+    expect(uiScaleForSize(2560, 1440), closeTo(1440 / 820, 0.001));
     // Small window: scales down so everything stays visible.
-    expect(uiScaleForSize(800, 500), closeTo(500 / 1240, 0.001));
+    expect(uiScaleForSize(800, 500), closeTo(500 / 820, 0.001));
     // Narrow but tall: width is the limiter.
     expect(uiScaleForSize(700, 1600), closeTo(700 / 1040, 0.001));
     // Floor and ceiling.
     expect(uiScaleForSize(300, 300), 0.38);
-    expect(uiScaleForSize(4000, 3000), 1.6);
+    expect(uiScaleForSize(4000, 3000), 2.2);
   });
 
   for (final size in [
@@ -61,20 +61,17 @@ void main() {
         for (var i = 0; i < cards.evaluate().length; i++)
           tester.getRect(cards.at(i))
       ];
-      // Cards stretch to fill the content width (no dead right
-      // side), including when maximized and scaled up.
-      expect(rects.first.right, greaterThan(size.width - 40));
+      // Two columns fill the content width (no dead right side),
+      // including when maximized and scaled up.
+      final maxRight = rects.map((r) => r.right).reduce((a, b) => a > b ? a : b);
+      expect(maxRight, greaterThan(size.width - 40));
       expect(rects.first.left, lessThan(size.width * 0.35));
-      // Everything visible: last card ends inside the window.
-      expect(rects.last.bottom, lessThanOrEqualTo(size.height + 1));
-      // Compact stacking: fixed 12px spacing scaled (max 1.6x),
-      // never a spacer spreading cards over the full height.
-      for (var i = 1; i < rects.length; i++) {
-        final gap = rects[i].top - rects[i - 1].bottom;
-        expect(gap, lessThan(40),
-            reason: 'gap between card ${i - 1} and $i at $size');
-        expect(gap, greaterThanOrEqualTo(0));
-      }
+      // Everything visible, and the grid uses a real share of
+      // the height instead of huddling in the top third.
+      final maxBottom =
+          rects.map((r) => r.bottom).reduce((a, b) => a > b ? a : b);
+      expect(maxBottom, lessThanOrEqualTo(size.height + 1));
+      expect(maxBottom, greaterThan(size.height * 0.38));
       // Cards keep natural height, not stretched tall.
       for (final r in rects) {
         expect(r.height, lessThan(size.height * 0.35));
@@ -163,5 +160,28 @@ void main() {
     await tester.tap(find.text('Location').last);
     await tester.pumpAndSettle();
     expect(find.text('Location'), findsOneWidget);
+  });
+
+  testWidgets('annoyances two columns, audit well inside window',
+      (tester) async {
+    await pumpAt(tester, const Size(2560, 1440));
+    await goToTab(tester, 'Windows Annoyances');
+    final boxes = find.byType(Checkbox);
+    expect(boxes, findsNWidgets(8));
+    final first = tester.getRect(boxes.at(0));
+    final fifth = tester.getRect(boxes.at(4));
+    // Second column starts to the right, near the top again.
+    expect(fifth.left, greaterThan(first.left + 300));
+    expect(fifth.top, lessThan(first.top + 120));
+    final audit = tester.getCenter(find.text('Audit — still in effect?'));
+    expect(audit.dy, lessThan(1440 * 0.9));
+  });
+
+  testWidgets('log fills the window height', (tester) async {
+    await pumpAt(tester, const Size(2560, 1440));
+    await goToTab(tester, 'Log');
+    final card = tester.getRect(find.byType(Card).first);
+    expect(card.bottom, greaterThan(1440 * 0.9));
+    expect(card.bottom, lessThanOrEqualTo(1440 + 1));
   });
 }

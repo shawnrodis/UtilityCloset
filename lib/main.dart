@@ -37,21 +37,19 @@ const Color teal = Color(0xFF00808C);
 // Fit-to-window scaling: everything stays visible at any window
 // size, no scrolling. One uniform scale for every tab, from the
 // window size alone: the smaller of the width fit (1040px design
-// width) and the height fit (1000px, the tallest section —
-// Windows Annoyances; the sidebar is ~850). Shorter sections
-// simply leave empty space below their cards instead of scaling
-// up, so switching tabs never changes the UI size. Shrinking the
-// window scales everything down proportionally, maximizing
-// scales it up. Floor 45% keeps it usable in a tiny window;
-// ceiling 160% stops ballooning on a huge monitor. Cards stretch
-// full width and keep their natural height stacked at the top.
+// width) and the height fit (820px — the sidebar; sections are
+// laid out in two columns where wide so none is taller). The
+// logical canvas is therefore always at least 1040x820, which is
+// what the two-column layouts are designed against. Shrinking
+// the window scales everything down proportionally, maximizing
+// scales it up (ceiling 220%). Switching tabs never rescales.
 const double designWidth = 1040;
-const double designHeight = 1240;
+const double designHeight = 820;
 
 double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
   final hScale = height / designHeight;
-  return (wScale < hScale ? wScale : hScale).clamp(0.38, 1.6);
+  return (wScale < hScale ? wScale : hScale).clamp(0.38, 2.2);
 }
 
 bool startMinimizedToTray = false;
@@ -1408,6 +1406,26 @@ class _ClosetHomeState extends State<ClosetHome> {
     );
   }
 
+  // Two equal columns with a fixed gutter; columns keep natural
+  // height, top-aligned, so wide windows use the width instead
+  // of leaving a dead bottom half.
+  Widget _twoCol(List<Widget> left, List<Widget> right) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: left)),
+        const SizedBox(width: 12),
+        Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: right)),
+      ],
+    );
+  }
+
   Widget _pageOverview() {
     final configured =
         _drives.where((r) => r.path.trim().isNotEmpty).length;
@@ -1419,43 +1437,45 @@ class _ClosetHomeState extends State<ClosetHome> {
         const Text(
             'Everything at a glance — pick a section on the left for the full controls.'),
         const SizedBox(height: 8),
-        _card('Network Drives & Locations', [
-          Text('$configured drive(s)/location(s) in the app list, including ones this PC already had.'),
-          ElevatedButton(
-              onPressed: () => setState(() => _nav = Nav.drives),
-              child: const Text('Open Network Drives & Locations')),
-        ]),
-        const SizedBox(height: 12),
-        _card('Printers', [
-          Text('${_printers.length} printer(s) installed (loaded on launch; Refresh List re-scans).'),
-          Row(children: [
+        _twoCol([
+          _card('Network Drives & Locations', [
+            Text('$configured drive(s)/location(s) in the app list, including ones this PC already had.'),
             ElevatedButton(
-                onPressed: _refreshPrinters, child: const Text('Refresh List')),
-            const SizedBox(width: 8),
-            ElevatedButton(
-                onPressed: () => setState(() => _nav = Nav.printers),
-                child: const Text('Open Printers')),
+                onPressed: () => setState(() => _nav = Nav.drives),
+                child: const Text('Open Network Drives & Locations')),
           ]),
-        ]),
-        const SizedBox(height: 12),
-        _card('Backup & Restore', [
-          Text('Backups live in $_backupPath'),
-          Row(children: [
-            ElevatedButton(
-                onPressed: _exportBackup, child: const Text('Export Backup')),
-            const SizedBox(width: 8),
-            ElevatedButton(
-                onPressed: () => setState(() => _nav = Nav.backup),
-                child: const Text('Open Backup')),
+          const SizedBox(height: 12),
+          _card('Backup & Restore', [
+            Text('Backups live in $_backupPath'),
+            Row(children: [
+              ElevatedButton(
+                  onPressed: _exportBackup, child: const Text('Export Backup')),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                  onPressed: () => setState(() => _nav = Nav.backup),
+                  child: const Text('Open Backup')),
+            ]),
           ]),
-        ]),
-        const SizedBox(height: 12),
-        _card('Windows Annoyances', [
-          Text(
-              'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'}'),
-          ElevatedButton(
-              onPressed: () => setState(() => _nav = Nav.annoyances),
-              child: const Text('Open Windows Annoyances')),
+        ], [
+          _card('Printers', [
+            Text('${_printers.length} printer(s) installed (loaded on launch; Refresh List re-scans).'),
+            Row(children: [
+              ElevatedButton(
+                  onPressed: _refreshPrinters, child: const Text('Refresh List')),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                  onPressed: () => setState(() => _nav = Nav.printers),
+                  child: const Text('Open Printers')),
+            ]),
+          ]),
+          const SizedBox(height: 12),
+          _card('Windows Annoyances', [
+            Text(
+                'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'}'),
+            ElevatedButton(
+                onPressed: () => setState(() => _nav = Nav.annoyances),
+                child: const Text('Open Windows Annoyances')),
+          ]),
         ]),
       ],
     );
@@ -1609,7 +1629,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Widget _pageBackup() {
-    return Column(children: [
+    return _twoCol([
       _card('Backup & Restore', [
         Row(children: [
           ElevatedButton(
@@ -1639,7 +1659,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         const Text(
             'Export snapshots what is actually on this PC right now: mapped network drives, installed printers, and the full monitor layout (position, size, primary display, orientation, refresh rate) — plus any drive/printer rows typed into the app that are not currently live. Import maps those drives back, re-adds the network printers, and applies the monitor layout to displays that are currently connected (missing displays are skipped, never forced). Display registry keys are also saved as Display-*.reg files in the same folder as a fallback.'),
       ]),
-      const SizedBox(height: 12),
+    ], [
       _card('Monitor Layout', [
         Row(children: [
           ElevatedButton(
@@ -1666,37 +1686,11 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Widget _pageRepairs() {
-    return Column(children: [
+    return _twoCol([
       _card('System File Checker', [
         ElevatedButton(onPressed: _runSfc, child: const Text('Run SFC Scan')),
         const Text(
             'Scans and repairs protected Windows system files (sfc /scannow). Runs in its own window — takes 10-20 minutes.'),
-      ]),
-      const SizedBox(height: 12),
-      _card('DISM — Windows Image Repair', [
-        Row(children: [
-          ElevatedButton(
-              onPressed: () => _runDism(
-                  ['/Online', '/Cleanup-Image', '/CheckHealth'],
-                  '/Online /Cleanup-Image /CheckHealth'),
-              child: const Text('Check Health')),
-          const SizedBox(width: 8),
-          ElevatedButton(
-              onPressed: () => _runDism(
-                  ['/Online', '/Cleanup-Image', '/ScanHealth'],
-                  '/Online /Cleanup-Image /ScanHealth'),
-              child: const Text('Scan Health')),
-          const SizedBox(width: 8),
-          ElevatedButton(
-              onPressed: () => _runDism(
-                  ['/Online', '/Cleanup-Image', '/RestoreHealth'],
-                  '/Online /Cleanup-Image /RestoreHealth'),
-              child: const Text('Restore Health')),
-        ]),
-        const Text(
-            'Check Health is a quick check for whether the image has been flagged as corrupted; Scan Health is a deeper scan for component store damage. Restore Health repairs the image, downloading replacement files via Windows Update — it takes a while (10-20+ minutes) and needs an internet connection for the download part. Each runs in its own window so you can watch progress.'),
-        const Text(
-            'This is the same repair as the PowerShell alternative (Repair-WindowsImage -Online -RestoreHealth) — no separate PowerShell button is needed.'),
       ]),
       const SizedBox(height: 12),
       _card('Display Cache', [
@@ -1725,6 +1719,32 @@ class _ClosetHomeState extends State<ClosetHome> {
             child: const Text('Rebuild Icon Cache')),
         const Text(
             'Deletes the icon cache and restarts Explorer. Save all open work first.'),
+      ]),
+    ], [
+      _card('DISM — Windows Image Repair', [
+        Row(children: [
+          ElevatedButton(
+              onPressed: () => _runDism(
+                  ['/Online', '/Cleanup-Image', '/CheckHealth'],
+                  '/Online /Cleanup-Image /CheckHealth'),
+              child: const Text('Check Health')),
+          const SizedBox(width: 8),
+          ElevatedButton(
+              onPressed: () => _runDism(
+                  ['/Online', '/Cleanup-Image', '/ScanHealth'],
+                  '/Online /Cleanup-Image /ScanHealth'),
+              child: const Text('Scan Health')),
+          const SizedBox(width: 8),
+          ElevatedButton(
+              onPressed: () => _runDism(
+                  ['/Online', '/Cleanup-Image', '/RestoreHealth'],
+                  '/Online /Cleanup-Image /RestoreHealth'),
+              child: const Text('Restore Health')),
+        ]),
+        const Text(
+            'Check Health is a quick check for whether the image has been flagged as corrupted; Scan Health is a deeper scan for component store damage. Restore Health repairs the image, downloading replacement files via Windows Update — it takes a while (10-20+ minutes) and needs an internet connection for the download part. Each runs in its own window so you can watch progress.'),
+        const Text(
+            'This is the same repair as the PowerShell alternative (Repair-WindowsImage -Online -RestoreHealth) — no separate PowerShell button is needed.'),
       ]),
     ]);
   }
@@ -1764,6 +1784,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
   Widget _pageAnnoyances() {
     return _card('Windows Annoyances', [
+      _twoCol([
       _toggleRow(
         'Force shutdown / restart (no warning)',
         _forcedShutdown,
@@ -1796,6 +1817,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; while Utility Closet is resident (tray icon present) the watcher re-promotes new icons every minute. Turning it off clears promotion for all apps.',
         _toggleTray,
       ),
+      ], [
       _toggleRow(
         'Microsoft Copilot in Windows',
         _copilot,
@@ -1828,6 +1850,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         null,
         _toggleCloseToTray,
       ),
+      ]),
       Row(children: [
         ElevatedButton(
             onPressed: () => _audit(),
