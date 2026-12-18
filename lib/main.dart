@@ -1862,10 +1862,10 @@ class _ClosetHomeState extends State<ClosetHome> {
         children: [
           SizedBox(
             width: (logicalWidth * 0.2).clamp(200.0, 320.0),
-            child: SingleChildScrollView(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(minHeight: logicalHeight),
-                child: IntrinsicHeight(
+            child: CustomScrollView(
+              slivers: [
+                SliverFillRemaining(
+                  hasScrollBody: false,
                   child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1977,21 +1977,19 @@ class _ClosetHomeState extends State<ClosetHome> {
                   ],
                   ),
                 ),
-              ),
+              ],
             ),
           ),
           const VerticalDivider(width: 1),
           Expanded(
-            child: SingleChildScrollView(
+            child: CustomScrollView(
               controller: _contentScroll,
-              padding: const EdgeInsets.all(12),
-              child: SizedBox(
-                width: double.infinity,
-                child: ConstrainedBox(
-                constraints:
-                    BoxConstraints(minHeight: logicalHeight - 24),
-                child: IntrinsicHeight(
-                  child: Column(
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.all(12),
+                  sliver: SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (_updateInfo != null && !_updateDismissed)
@@ -2039,10 +2037,10 @@ class _ClosetHomeState extends State<ClosetHome> {
                       child: Text('Loading…'),
                     ),
                   ],
+                    ),
                   ),
                 ),
-                ),
-              ),
+              ],
             ),
           ),
         ],
