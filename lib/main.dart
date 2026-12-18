@@ -1789,7 +1789,25 @@ class _ClosetHomeState extends State<ClosetHome> {
     return RepaintBoundary(
       key: _shotKey,
       child: Scaffold(
-      body: Row(
+      // Auto-scale with window size, like Homestead: the layout is
+      // designed at 1040x780 (100%). Shrinking the window scales
+      // everything down proportionally so it stays in view instead
+      // of wrapping/clipping; maximizing grows it a little. Floor
+      // 65% keeps text readable, ceiling 115% stops ballooning.
+      body: LayoutBuilder(builder: (context, constraints) {
+        final wScale = constraints.maxWidth / 1040;
+        final hScale = constraints.maxHeight / 780;
+        final raw = wScale < hScale ? wScale : hScale;
+        final scale = raw.clamp(0.65, 1.15);
+        return Align(
+          alignment: Alignment.topLeft,
+          child: Transform.scale(
+            scale: scale,
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: constraints.maxWidth / scale,
+              height: constraints.maxHeight / scale,
+              child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
@@ -1963,7 +1981,11 @@ class _ClosetHomeState extends State<ClosetHome> {
             ),
           ),
         ],
-      ),
+              ),
+            ),
+          ),
+        );
+      }),
       ),
     );
   }

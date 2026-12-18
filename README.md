@@ -45,6 +45,11 @@ everywhere (drives, printers, repairs, resets, updates, toggles)
 now show a labeled progress bar and a completion popup, success
 or failure.
 
+Patched 2026-12-18: the UI auto-scales with the window, like
+Homestead. Shrinking the window scales everything down
+proportionally (floor 65% for readability) so it stays in view;
+maximizing grows it slightly (ceiling 115%).
+
 ## What's new in v1.2.1
 
 Classic context menu toggle under Windows Annoyances: right-click
