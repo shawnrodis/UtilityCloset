@@ -1854,7 +1854,16 @@ class _ClosetHomeState extends State<ClosetHome> {
           child: Transform.scale(
             scale: scale,
             alignment: Alignment.topLeft,
-            child: SizedBox(
+            // OverflowBox: when scale < 1 the logical canvas is
+            // bigger than the window, and plain constraints would
+            // clamp it back to window size (the shrink-wrap bug).
+            child: OverflowBox(
+              alignment: Alignment.topLeft,
+              minWidth: 0,
+              maxWidth: double.infinity,
+              minHeight: 0,
+              maxHeight: double.infinity,
+              child: SizedBox(
               width: constraints.maxWidth / scale,
               height: constraints.maxHeight / scale,
               child: Row(
@@ -2044,6 +2053,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             ),
           ),
         ],
+              ),
               ),
             ),
           ),
