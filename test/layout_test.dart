@@ -39,11 +39,11 @@ void main() {
     // Maximized: height is the limiter, grows past 100%.
     expect(uiScaleForSize(2560, 1440), closeTo(1440 / 1240, 0.001));
     // Small window: scales down so everything stays visible.
-    expect(uiScaleForSize(800, 500), 0.45);
+    expect(uiScaleForSize(800, 500), closeTo(500 / 1240, 0.001));
     // Narrow but tall: width is the limiter.
     expect(uiScaleForSize(700, 1600), closeTo(700 / 1040, 0.001));
     // Floor and ceiling.
-    expect(uiScaleForSize(300, 300), 0.45);
+    expect(uiScaleForSize(300, 300), 0.38);
     expect(uiScaleForSize(4000, 3000), 1.6);
   });
 

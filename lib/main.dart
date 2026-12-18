@@ -51,7 +51,7 @@ const double designHeight = 1240;
 double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
   final hScale = height / designHeight;
-  return (wScale < hScale ? wScale : hScale).clamp(0.45, 1.6);
+  return (wScale < hScale ? wScale : hScale).clamp(0.38, 1.6);
 }
 
 bool startMinimizedToTray = false;
