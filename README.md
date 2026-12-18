@@ -46,7 +46,9 @@ listing each check. A failed check shows what went wrong and writes
 the details to the Log. Turning it back on also launches Copilot
 once after reinstalling, since the taskbar icon often only appears
 after a first run, and a labeled progress bar shows each step while
-the toggle works.
+the toggle works. The tray-icons toggle is more aggressive now too:
+it promotes every per-app icon, reapplies after restarting Explorer,
+and verifies the result.
 
 ## What's new in v1.2.0
 

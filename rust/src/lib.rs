@@ -1583,6 +1583,62 @@ fn apply_welcome_experience(on: bool) -> bool {
     ok
 }
 
+/// Per-app tray promotion: Windows 11 keeps an IsPromoted flag
+/// per icon under NotifyIconSettings, and a demoted app stays in
+/// the overflow even with EnableAutoTray=0. Set every entry.
+fn apply_tray_promotion(on: bool) -> bool {
+    let value = if on { 1 } else { 0 };
+    let script = format!(
+        "$base = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings'; \
+         if (Test-Path $base) {{ Get-ChildItem $base | ForEach-Object {{ \
+           New-ItemProperty -Path $_.PsPath -Name IsPromoted -Value {value} -PropertyType DWord -Force | Out-Null }} }}; 'done'"
+    );
+    run_ps(&script).is_ok()
+}
+
+/// (total entries, promoted entries) under NotifyIconSettings.
+fn tray_promotion_counts() -> (usize, usize) {
+    let script = "$base = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings'; \
+        $items = @(Get-ChildItem $base -ErrorAction SilentlyContinue); \
+        $promoted = @($items | Where-Object { (Get-ItemProperty $_.PsPath -ErrorAction SilentlyContinue).IsPromoted -eq 1 }); \
+        \"$($items.Count) $($promoted.Count)\"";
+    match run_ps(script) {
+        Ok(t) => {
+            let mut parts = t.split_whitespace().filter_map(|x| x.parse::<usize>().ok());
+            (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn tray_checks(on: bool, auto_tray_off: bool, total: usize, promoted: usize) -> Vec<(String, bool, String)> {
+    vec![
+        (
+            "EnableAutoTray".to_string(),
+            auto_tray_off == on,
+            if on { "EnableAutoTray = 0 (no auto-hide)".to_string() }
+            else { "EnableAutoTray restored (auto-hide allowed)".to_string() },
+        ),
+        (
+            "Per-app promotion".to_string(),
+            if on { promoted == total } else { promoted == 0 },
+            format!("{promoted} of {total} tray icons promoted (IsPromoted)"),
+        ),
+    ]
+}
+
+fn verify_tray_json(on: bool) -> serde_json::Value {
+    let (total, promoted) = tray_promotion_counts();
+    let checks = tray_checks(on, is_show_all_tray_icons(), total, promoted);
+    let all_ok = checks.iter().all(|(_, ok, _)| *ok);
+    serde_json::json!({
+        "ok": all_ok,
+        "checks": checks.iter().map(|(name, ok, detail)| {
+            serde_json::json!({ "name": name, "ok": ok, "detail": detail })
+        }).collect::<Vec<_>>(),
+    })
+}
+
 fn apply_show_all_tray_icons(on: bool) -> bool {
     let (auto_tray, no_notify) = if on { ("0", "1") } else { ("1", "0") };
     let values = [
@@ -1602,6 +1658,9 @@ fn apply_show_all_tray_icons(on: bool) -> bool {
         if !reg_add(key, name, "REG_DWORD", value) {
             ok = false;
         }
+    }
+    if !apply_tray_promotion(on) {
+        ok = false;
     }
     ok
 }
@@ -2655,13 +2714,22 @@ pub extern "C" fn uc_apply_welcome_experience(input: *const c_char) -> *mut c_ch
 #[no_mangle]
 pub extern "C" fn uc_apply_show_all_tray_icons(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
-    json_ptr(apply_toggle_json(
-        on,
-        apply_show_all_tray_icons,
-        "Show all tray icons ON: notification-area icons will no longer hide in the overflow menu.",
-        "Show all tray icons OFF: Windows will hide inactive tray icons in the overflow menu again.",
-        "Failed to change the tray-icons setting — the toggle was left unchanged.",
-    ))
+    let applied = apply_show_all_tray_icons(on);
+    let verify = verify_tray_json(on);
+    let ok = applied && verify["ok"].as_bool().unwrap_or(false);
+    json_ptr(serde_json::json!({
+        "ok": ok,
+        "checks": verify["checks"],
+        "log": [if ok {
+            if on {
+                "Show all tray icons ON: EnableAutoTray=0 and every per-app icon promoted."
+            } else {
+                "Show all tray icons OFF: auto-hide restored and per-app promotion cleared."
+            }
+        } else {
+            "Tray-icons change did not fully verify — see the checks."
+        }],
+    }))
 }
 
 #[no_mangle]
@@ -2831,6 +2899,14 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_checks_match_requested_state() {
+        assert!(tray_checks(true, true, 12, 12).iter().all(|(_, ok, _)| *ok));
+        assert!(tray_checks(false, false, 12, 0).iter().all(|(_, ok, _)| *ok));
+        let c = tray_checks(true, true, 12, 9);
+        assert!(c[0].1 && !c[1].1);
+    }
 
     #[test]
     fn copilot_checks_match_requested_state() {

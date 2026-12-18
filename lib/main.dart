@@ -864,16 +864,45 @@ class _ClosetHomeState extends State<ClosetHome> {
       });
 
   Future<void> _toggleTray(bool on) => _runBusy(() async {
-        final r = await RustBridge.applyTray(on);
+        _setProgress('Tray icons: applying…', 0.3);
+        var r = await RustBridge.applyTray(on);
         _logLines(r['log']);
         if (r['ok'] == true) {
           setState(() => _trayAll = on);
-          _setProgress('Copilot: restarting Explorer…', 0.75);
+          _setProgress('Tray icons: restarting Explorer…', 0.6);
           _logLine('Restarting Explorer so the taskbar picks this up (the taskbar will briefly disappear and come back).');
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
+          // Explorer can rewrite per-app promotion on restart,
+          // so reapply and verify after it comes back.
+          _setProgress('Tray icons: reapplying and verifying…', 0.9);
+          r = await RustBridge.applyTray(on);
+          final checks = (r['checks'] as List? ?? const [])
+              .map((c) => Map<String, dynamic>.from(c as Map))
+              .toList();
+          final lines = checks
+              .map((c) =>
+                  '${c['ok'] == true ? '✓' : '✗'} ${c['name']}: ${c['detail']}')
+              .toList();
+          for (final line in lines) {
+            _logLine('Tray check — $line');
+          }
+          if (r['ok'] == true) {
+            await _infoDialog(
+                on ? 'All tray icons shown — done' : 'Tray icons back to normal — done',
+                'Checked after applying:\n\n${lines.join('\n')}');
+          } else {
+            await _surfaceFailure(
+                'Tray icons change incomplete',
+                'Checked after applying:\n\n${lines.join('\n')}\n\n'
+                'Tried EnableAutoTray, NoAutoTrayNotify, and IsPromoted on every NotifyIconSettings entry, then reapplied after restarting Explorer.\n\n'
+                'A newly appearing app can register a fresh demoted icon later; flip this toggle off and on to promote it too.');
+          }
         } else {
-          _logLine('Failed to change the tray-icons setting — the toggle was left unchanged.');
+          await _surfaceFailure(
+              'Tray icons change failed',
+              'The registry change did not succeed or verify, so the toggle was left unchanged.\n\n'
+              'Tried EnableAutoTray, NoAutoTrayNotify, and IsPromoted on every NotifyIconSettings entry.');
         }
       });
 
@@ -1485,7 +1514,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _trayAll,
         'Every tray icon stays visible, none hidden in the overflow menu. Restarts Explorer.',
         'Stops Windows hiding system-tray icons in the overflow menu behind the up-arrow, so every notification-area icon stays visible on the taskbar. Applying this restarts Explorer — the taskbar will briefly disappear and come back.',
-        'Caveat: on Windows 11 some apps\' per-app overflow settings can still override this, so it is the closest thing to a global switch, not a guaranteed override for every app.',
+        'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; flip the toggle off and on to promote that one too. Turning it off clears promotion for all apps.',
         _toggleTray,
       ),
       _toggleRow(
