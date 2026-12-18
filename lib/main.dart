@@ -1845,7 +1845,13 @@ class _ClosetHomeState extends State<ClosetHome> {
         // window, so every button stays clickable at any scale.
         // The logical canvas has the window's aspect ratio, so
         // BoxFit.fill is a uniform scale, never a stretch.
-        return FittedBox(
+        // The SizedBox forces the FittedBox to the full window
+        // size: under loose constraints a FittedBox sizes itself
+        // to its child and would never scale up when maximized.
+        return SizedBox(
+          width: constraints.maxWidth,
+          height: constraints.maxHeight,
+          child: FittedBox(
           fit: BoxFit.fill,
           alignment: Alignment.topLeft,
           clipBehavior: Clip.hardEdge,
@@ -2040,6 +2046,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           ),
         ],
               ),
+          ),
           ),
         );
       }),

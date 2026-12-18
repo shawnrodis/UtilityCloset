@@ -61,36 +61,23 @@ void main() {
         for (var i = 0; i < cards.evaluate().length; i++)
           tester.getRect(cards.at(i))
       ];
-      // getRect reports logical (pre-scale) width/height, so
-      // compare against the logical canvas size.
-      final scale = uiScaleForSize(size.width, size.height);
-      final logicalWidth = size.width / scale;
-      final logicalHeight = size.height / scale;
-      final sidebarWidth = (logicalWidth * 0.2).clamp(200.0, 320.0);
-      // Cards stretch to fill the content width (no dead right side).
-      expect(rects.first.width,
-          greaterThan(logicalWidth - sidebarWidth - 40));
-      // Everything visible: last card centre inside the window.
-      final lastCentre = tester.getCenter(cards.last);
-      expect(lastCentre.dy, lessThanOrEqualTo(size.height));
-      expect(lastCentre.dx, lessThanOrEqualTo(size.width));
-      // Compact stacking: fixed 12px spacing, never a spacer
-      // spreading cards over the full height. Centres are in
-      // physical coordinates, heights in logical ones.
-      final centres = [
-        for (var i = 0; i < cards.evaluate().length; i++)
-          tester.getCenter(cards.at(i))
-      ];
+      // Cards stretch to fill the content width (no dead right
+      // side), including when maximized and scaled up.
+      expect(rects.first.right, greaterThan(size.width - 40));
+      expect(rects.first.left, lessThan(size.width * 0.35));
+      // Everything visible: last card ends inside the window.
+      expect(rects.last.bottom, lessThanOrEqualTo(size.height + 1));
+      // Compact stacking: fixed 12px spacing scaled (max 1.6x),
+      // never a spacer spreading cards over the full height.
       for (var i = 1; i < rects.length; i++) {
-        final gap = (centres[i].dy - centres[i - 1].dy) / scale -
-            (rects[i].height + rects[i - 1].height) / 2;
+        final gap = rects[i].top - rects[i - 1].bottom;
         expect(gap, lessThan(40),
             reason: 'gap between card ${i - 1} and $i at $size');
         expect(gap, greaterThanOrEqualTo(0));
       }
       // Cards keep natural height, not stretched tall.
       for (final r in rects) {
-        expect(r.height, lessThan(logicalHeight * 0.35));
+        expect(r.height, lessThan(size.height * 0.35));
       }
     });
 
