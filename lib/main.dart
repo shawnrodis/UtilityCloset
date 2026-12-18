@@ -2098,8 +2098,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               slivers: [
                 SliverPadding(
                   padding: const EdgeInsets.all(12),
-                  sliver: SliverFillRemaining(
-                    hasScrollBody: false,
+                  sliver: SliverToBoxAdapter(
                     child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
