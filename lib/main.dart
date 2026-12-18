@@ -37,14 +37,14 @@ const Color teal = Color(0xFF00808C);
 // Fit-to-window scaling: everything stays visible at any window
 // size, no scrolling. One uniform scale for every tab, from the
 // window size alone: the smaller of the width fit (1040px design
-// width) and the height fit (980px — the sidebar; sections are
+// width) and the height fit (860px — the sidebar; sections are
 // laid out in two columns where wide so none is taller). The
-// logical canvas is therefore always at least 1040x980, which is
+// logical canvas is therefore always at least 1040x860, which is
 // what the two-column layouts are designed against. Shrinking
 // the window scales everything down proportionally, maximizing
 // scales it up (ceiling 220%). Switching tabs never rescales.
 const double designWidth = 1040;
-const double designHeight = 980;
+const double designHeight = 860;
 
 double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
@@ -1808,6 +1808,31 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Note: Microsoft can reintroduce new prompts in major updates, so this suppresses the current screen rather than guaranteeing it never returns in any future form.',
         _toggleWelcome,
       ),
+      Row(children: [
+        ElevatedButton(
+            onPressed: () => _audit(),
+            child: const Text('Audit — still in effect?')),
+        const SizedBox(width: 8),
+        ElevatedButton(
+            onPressed: _resetDefaults, child: const Text('Reset to defaults')),
+      ]),
+      const Padding(
+        padding: EdgeInsets.only(top: 6, bottom: 6),
+        child: Text(
+            'Audit checks every toggle above against the actual registry/system values (Windows updates can quietly reset them) and offers to reapply anything that drifted.',
+            style: TextStyle(fontSize: 12)),
+      ),
+      const ExpansionTile(
+        title: Text('About Reset to defaults', style: TextStyle(fontSize: 13)),
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: EdgeInsets.only(bottom: 8),
+        dense: true,
+        expandedCrossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back). This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
+        ],
+      ),
       ], [
       _toggleRow(
         'Always show all taskbar tray icons',
@@ -1852,31 +1877,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         _toggleClassicMenu,
       ),
       ]),
-      Row(children: [
-        ElevatedButton(
-            onPressed: () => _audit(),
-            child: const Text('Audit — still in effect?')),
-        const SizedBox(width: 8),
-        ElevatedButton(
-            onPressed: _resetDefaults, child: const Text('Reset to defaults')),
-      ]),
-      const Padding(
-        padding: EdgeInsets.only(top: 6, bottom: 6),
-        child: Text(
-            'Audit checks every toggle above against the actual registry/system values (Windows updates can quietly reset them) and offers to reapply anything that drifted.',
-            style: TextStyle(fontSize: 12)),
-      ),
-      const ExpansionTile(
-        title: Text('About Reset to defaults', style: TextStyle(fontSize: 13)),
-        tilePadding: EdgeInsets.zero,
-        childrenPadding: EdgeInsets.only(bottom: 8),
-        dense: true,
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back). This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
-        ],
-      ),
     ]);
   }
 
