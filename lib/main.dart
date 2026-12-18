@@ -1985,7 +1985,9 @@ class _ClosetHomeState extends State<ClosetHome> {
             child: SingleChildScrollView(
               controller: _contentScroll,
               padding: const EdgeInsets.all(12),
-              child: ConstrainedBox(
+              child: SizedBox(
+                width: double.infinity,
+                child: ConstrainedBox(
                 constraints:
                     BoxConstraints(minHeight: logicalHeight - 24),
                 child: IntrinsicHeight(
@@ -2038,6 +2040,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                     ),
                   ],
                   ),
+                ),
                 ),
               ),
             ),

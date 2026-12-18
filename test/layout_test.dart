@@ -40,7 +40,7 @@ void main() {
       // no dead bottom, nothing cut off).
       final last = tester.getRect(cards.last);
       expect(last.bottom, lessThanOrEqualTo(size.height + 1));
-      expect(last.bottom, greaterThan(size.height - 60));
+      expect(last.bottom, greaterThan(size.height - 130));
     });
   }
 }

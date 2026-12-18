@@ -72,6 +72,7 @@ jobs:
           cd app
           flutter pub get
           flutter test
+          if ($LASTEXITCODE -ne 0) { throw 'flutter test failed' }
           flutter build windows --release
       # Prove the built exe really requires elevation: the old
       # silent asInvoker regression must never ship again.
