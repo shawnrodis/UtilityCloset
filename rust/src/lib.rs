@@ -420,7 +420,15 @@ fn load_config_vec() -> Vec<DriveRow> {
 }
 
 fn save_config_vec(drives: &[DriveRow]) -> Result<(), String> {
-    std::fs::write(config_path(), serialize_config(drives)).map_err(|e| e.to_string())
+    // Preserve Intended* audit keys across drive-config saves.
+    let intended = intended_states();
+    let mut text = serialize_config(drives);
+    for (id, key) in INTENDED_KEYS {
+        if let Some(on) = intended.get(id) {
+            text.push_str(&format!("{key}={}\n", if *on { 1 } else { 0 }));
+        }
+    }
+    std::fs::write(config_path(), text).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -2028,6 +2036,181 @@ fn repin_copilot_to_taskbar() -> &'static str {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Audit: is everything still in effect?
+//
+// Toggle state shown in the UI is read back from the registry, so if a
+// Windows update quietly resets a value, the toggle simply shows the
+// new state and nobody notices the drift. To catch that, every toggle
+// flip also records the intended state in UtilityCloset.ini
+// (Intended* keys, preserved across drive-config saves). Audit
+// compares intended vs the full set of registry/system values each
+// toggle is supposed to hold, not just its read switch.
+// ---------------------------------------------------------------------------
+
+const INTENDED_KEYS: [(&str, &str); 6] = [
+    ("forced_shutdown", "IntendedForcedShutdown"),
+    ("instant_close_frozen", "IntendedInstantCloseFrozen"),
+    ("welcome_experience_on", "IntendedWelcomeExperience"),
+    ("show_all_tray_icons", "IntendedShowAllTrayIcons"),
+    ("copilot_enabled", "IntendedCopilotEnabled"),
+    ("classic_context_menu", "IntendedClassicContextMenu"),
+];
+
+fn parse_intended_text(text: &str) -> std::collections::HashMap<String, bool> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if let Some((id, _)) = INTENDED_KEYS.iter().find(|(_, key)| *key == k.trim()) {
+                out.insert(id.to_string(), v.trim() == "1");
+            }
+        }
+    }
+    out
+}
+
+fn intended_states() -> std::collections::HashMap<String, bool> {
+    parse_intended_text(&std::fs::read_to_string(config_path()).unwrap_or_default())
+}
+
+/// Record intended states, preserving the drive config in the ini.
+fn record_intended(updates: &[(&str, bool)]) {
+    let drives = load_config_vec();
+    let mut intended = intended_states();
+    for (id, on) in updates {
+        intended.insert(id.to_string(), *on);
+    }
+    let mut text = serialize_config(&drives);
+    for (id, key) in INTENDED_KEYS {
+        if let Some(on) = intended.get(id) {
+            text.push_str(&format!("{key}={}\n", if *on { 1 } else { 0 }));
+        }
+    }
+    let _ = std::fs::write(config_path(), text);
+}
+
+fn reg_dword(key: &str, name: &str) -> Option<u32> {
+    let v = reg_value_last(key, name)?;
+    u32::from_str_radix(v.trim_start_matches("0x"), 16).ok().or_else(|| v.parse().ok())
+}
+
+fn reg_sz(key: &str, name: &str) -> Option<String> {
+    reg_value_last(key, name)
+}
+
+type AuditCheck = (String, bool, String);
+
+fn check(name: &str, ok: bool, detail: String) -> AuditCheck {
+    (name.to_string(), ok, detail)
+}
+
+/// Pure audit verdict for one toggle from its detailed checks.
+fn audit_item(id: &str, name: &str, intended: bool, actual: bool, checks: Vec<AuditCheck>) -> serde_json::Value {
+    let ok = checks.iter().all(|(_, c, _)| *c);
+    serde_json::json!({
+        "id": id, "name": name, "intended": intended, "actual": actual, "ok": ok,
+        "checks": checks.iter().map(|(n, c, d)| serde_json::json!({"name": n, "ok": c, "detail": d})).collect::<Vec<_>>(),
+    })
+}
+
+fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
+    // Intended = recorded flips; anything never recorded seeds from
+    // the state the UI is showing (first audit baselines, later
+    // audits catch drift from there).
+    let recorded = intended_states();
+    let want = |id: &str, default: bool| -> bool {
+        recorded.get(id).copied()
+            .or_else(|| fallback.get(id).and_then(|v| v.as_bool()))
+            .unwrap_or(default)
+    };
+    let forced = want("forced_shutdown", false);
+    let instant = want("instant_close_frozen", false);
+    let welcome = want("welcome_experience_on", true);
+    let tray = want("show_all_tray_icons", false);
+    let copilot = want("copilot_enabled", true);
+    let classic = want("classic_context_menu", false);
+    record_intended(&[
+        ("forced_shutdown", forced), ("instant_close_frozen", instant),
+        ("welcome_experience_on", welcome), ("show_all_tray_icons", tray),
+        ("copilot_enabled", copilot), ("classic_context_menu", classic),
+    ]);
+
+    // Forced + instant share the Desktop timeouts; expected values
+    // depend on the pair, exactly as the apply functions write them.
+    let (exp_auto, exp_kill, exp_hung) = if instant {
+        ("1", "1000", "1000")
+    } else if forced {
+        ("1", "2000", "2000")
+    } else {
+        ("0", "20000", "5000")
+    };
+    let desktop_check = |name: &str, expected: &str| -> AuditCheck {
+        let actual = reg_sz(DESKTOP_KEY, name);
+        check(name, actual.as_deref() == Some(expected),
+            format!("{name} = {} (expected {expected})", actual.as_deref().unwrap_or("missing")))
+    };
+    let forced_item = audit_item("forced_shutdown", "Force shutdown / restart", forced, is_forced_shutdown(), vec![
+        desktop_check("AutoEndTasks", exp_auto),
+        desktop_check("WaitToKillAppTimeout", exp_kill),
+        desktop_check("HungAppTimeout", exp_hung),
+    ]);
+    let svc = reg_sz(r"HKLM\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout");
+    let exp_svc = if instant { "1000" } else { "5000" };
+    let instant_item = audit_item("instant_close_frozen", "Instantly close frozen apps", instant, is_instant_close_frozen(), vec![
+        desktop_check("HungAppTimeout", exp_hung),
+        check("WaitToKillServiceTimeout", svc.as_deref() == Some(exp_svc),
+            format!("WaitToKillServiceTimeout = {} (expected {exp_svc})", svc.as_deref().unwrap_or("missing"))),
+    ]);
+
+    let welcome_values = [
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement", "ScoobeSystemSettingEnabled"),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-310093Enabled"),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SoftLandingEnabled"),
+    ];
+    let welcome_item = audit_item("welcome_experience_on", "Windows welcome experience", welcome, is_welcome_experience_on(),
+        welcome_values.iter().map(|(key, name)| {
+            let v = reg_dword(key, name);
+            // Missing counts as the Windows default (on).
+            let ok = if welcome { v != Some(0) } else { v == Some(0) };
+            check(name, ok, format!("{name} = {} (expected {})",
+                v.map(|x| x.to_string()).unwrap_or_else(|| "missing".into()),
+                if welcome { "1 or missing" } else { "0" }))
+        }).collect());
+
+    let (total, promoted) = tray_promotion_counts();
+    let mut tray_checks_list = tray_checks(tray, is_show_all_tray_icons(), total, promoted);
+    let no_notify = reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoAutoTrayNotify");
+    tray_checks_list.push(check("NoAutoTrayNotify",
+        if tray { no_notify == Some(1) } else { no_notify != Some(1) },
+        format!("NoAutoTrayNotify = {} (expected {})",
+            no_notify.map(|x| x.to_string()).unwrap_or_else(|| "missing".into()),
+            if tray { "1" } else { "0 or missing" })));
+    let tray_item = audit_item("show_all_tray_icons", "Always show all tray icons", tray, is_show_all_tray_icons(), tray_checks_list);
+
+    let mut copilot_checks_list = copilot_checks(copilot, is_copilot_enabled(), copilot_still_present(), copilot_pin_present());
+    let button = reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowCopilotButton");
+    copilot_checks_list.push(check("ShowCopilotButton",
+        if copilot { button != Some(0) } else { button == Some(0) },
+        format!("ShowCopilotButton = {} (expected {})",
+            button.map(|x| x.to_string()).unwrap_or_else(|| "missing".into()),
+            if copilot { "1 or missing" } else { "0" })));
+    let copilot_item = audit_item("copilot_enabled", "Microsoft Copilot", copilot, is_copilot_enabled(), copilot_checks_list);
+
+    let classic_item = audit_item("classic_context_menu", "Classic context menu", classic, is_classic_context_menu(), vec![
+        check("InprocServer32", is_classic_context_menu() == classic,
+            if classic { "Classic-menu key present with empty default".into() }
+            else { "Classic-menu key absent (Windows 11 menu)".into() }),
+    ]);
+
+    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item];
+    let drifted: Vec<String> = items.iter()
+        .filter(|i| i["ok"].as_bool() != Some(true))
+        .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
+        .collect();
+    serde_json::json!({ "ok": drifted.is_empty(), "items": items, "drifted": drifted })
+}
+
 // ---------------------------------------------------------------------------
 // Reset to Windows defaults (egui's Reset button, minus the inline
 // Explorer restart — that is reported via explorer_restart_needed
@@ -2081,6 +2264,11 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     } else {
         log.push("Failed to reset the classic context menu — that toggle was left unchanged.".to_string());
     }
+    record_intended(&[
+        ("forced_shutdown", false), ("instant_close_frozen", false),
+        ("welcome_experience_on", true), ("show_all_tray_icons", false),
+        ("copilot_enabled", true), ("classic_context_menu", false),
+    ]);
     let states = get_states_value();
     let explorer_restart_needed = tray_before != states["show_all_tray_icons"].as_bool().unwrap_or(false)
         || copilot_before != states["copilot_enabled"].as_bool().unwrap_or(true)
@@ -2659,6 +2847,7 @@ pub extern "C" fn uc_restart_explorer(_input: *const c_char) -> *mut c_char {
 }
 
 fn apply_toggle_json(
+    id: &str,
     on: bool,
     apply: fn(bool) -> bool,
     on_msg: &str,
@@ -2666,6 +2855,16 @@ fn apply_toggle_json(
     fail_msg: &str,
 ) -> serde_json::Value {
     let ok = apply(on);
+    if ok {
+        record_intended(&[(id, on)]);
+        // Instant close and forced shutdown move together.
+        if id == "instant_close_frozen" && on {
+            record_intended(&[("forced_shutdown", true)]);
+        }
+        if id == "forced_shutdown" && !on {
+            record_intended(&[("instant_close_frozen", false)]);
+        }
+    }
     let mut log = Vec::new();
     if ok {
         log.push(if on { on_msg } else { off_msg }.to_string());
@@ -2679,7 +2878,7 @@ fn apply_toggle_json(
 pub extern "C" fn uc_apply_forced_shutdown(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
-        on,
+        "forced_shutdown", on,
         apply_forced_shutdown,
         "Forced shutdown ON: Windows will end open apps itself after about 2 seconds instead of showing the \"apps are preventing shutdown\" warning.",
         "Forced shutdown OFF: Windows will show the \"apps are preventing shutdown\" warning again.",
@@ -2691,7 +2890,7 @@ pub extern "C" fn uc_apply_forced_shutdown(input: *const c_char) -> *mut c_char 
 pub extern "C" fn uc_apply_instant_close_frozen(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
-        on,
+        "instant_close_frozen", on,
         apply_instant_close_frozen,
         "Instant close ON: a not-responding app is ended after about 1 second (HungAppTimeout, WaitToKillAppTimeout and service timeout all 1000 ms) instead of Windows waiting ~5–20 seconds.",
         "Instant close OFF: frozen-app and shutdown timeouts restored to Windows defaults.",
@@ -2703,7 +2902,7 @@ pub extern "C" fn uc_apply_instant_close_frozen(input: *const c_char) -> *mut c_
 pub extern "C" fn uc_apply_welcome_experience(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
-        on,
+        "welcome_experience_on", on,
         apply_welcome_experience,
         "Windows welcome experience ON: the post-update setup screen may appear again.",
         "Windows welcome experience OFF: the post-update setup screen is suppressed.",
@@ -2715,6 +2914,9 @@ pub extern "C" fn uc_apply_welcome_experience(input: *const c_char) -> *mut c_ch
 pub extern "C" fn uc_apply_show_all_tray_icons(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     let applied = apply_show_all_tray_icons(on);
+    if applied {
+        record_intended(&[("show_all_tray_icons", on)]);
+    }
     let verify = verify_tray_json(on);
     let ok = applied && verify["ok"].as_bool().unwrap_or(false);
     json_ptr(serde_json::json!({
@@ -2736,7 +2938,7 @@ pub extern "C" fn uc_apply_show_all_tray_icons(input: *const c_char) -> *mut c_c
 pub extern "C" fn uc_apply_copilot_enabled(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
-        on,
+        "copilot_enabled", on,
         apply_copilot_enabled,
         "Microsoft Copilot ON: policy cleared.",
         "Microsoft Copilot OFF: policy set.",
@@ -2748,7 +2950,7 @@ pub extern "C" fn uc_apply_copilot_enabled(input: *const c_char) -> *mut c_char 
 pub extern "C" fn uc_apply_classic_context_menu(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
-        on,
+        "classic_context_menu", on,
         apply_classic_context_menu,
         "Classic context menu ON: right-click shows the full menu, no Shift needed (after Explorer restarts).",
         "Classic context menu OFF: the Windows 11 menu is back, full menu under Show more options (after Explorer restarts).",
@@ -2795,6 +2997,13 @@ pub extern "C" fn uc_reset_defaults(_input: *const c_char) -> *mut c_char {
     json_ptr(serde_json::json!({
         "log": log, "states": states, "explorer_restart_needed": explorer_restart_needed
     }))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_audit_annoyances(input: *const c_char) -> *mut c_char {
+    let fallback = serde_json::from_str::<serde_json::Value>(&cstr_to_string(input))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    json_ptr(audit_annoyances_json(&fallback))
 }
 
 #[no_mangle]
@@ -2906,6 +3115,19 @@ mod tests {
         assert!(tray_checks(false, false, 12, 0).iter().all(|(_, ok, _)| *ok));
         let c = tray_checks(true, true, 12, 9);
         assert!(c[0].1 && !c[1].1);
+    }
+
+    #[test]
+    fn audit_intended_parse_and_item_verdict() {
+        let m = parse_intended_text("Count=0\nIntendedClassicContextMenu=1\nIntendedCopilotEnabled=0\nJunk=1\n");
+        assert_eq!(m.get("classic_context_menu"), Some(&true));
+        assert_eq!(m.get("copilot_enabled"), Some(&false));
+        assert_eq!(m.len(), 2);
+        let pass = audit_item("x", "X", true, true, vec![check("a", true, "ok".into())]);
+        assert_eq!(pass["ok"], true);
+        let drift = audit_item("x", "X", true, false, vec![check("a", false, "reset".into())]);
+        assert_eq!(drift["ok"], false);
+        assert_eq!(drift["intended"], true);
     }
 
     #[test]

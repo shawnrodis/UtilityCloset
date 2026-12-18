@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.2.1';
+const String appVersion = '1.2.2';
 const Color teal = Color(0xFF00808C);
 
 void main() {
@@ -130,6 +130,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   String _updateFallbackInstaller = '';
   String _updateFallbackPage = '';
   bool _busy = false;
+  bool _suppressDone = false;
   String? _progressLabel;
   double? _progressValue;
   bool _started = false;
@@ -227,7 +228,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   // Dismissal is per asset: silent checks stay quiet for that exact
   // asset, manual checks always show it.
   Future<void> _checkUpdates({bool silent = false}) async {
-    if (!silent) setState(() => _updateStatus = 'Checking…');
+    if (!silent) { setState(() => _updateStatus = 'Checking…'); _setProgress('Checking for updates…', 0.5); }
     try {
       final r = await RustBridge.checkUpdate(appVersion, manual: !silent);
       if (r['available'] == true) {
@@ -314,6 +315,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       });
       return;
     }
+    _setProgress('Update: downloading…', 0);
     setState(() {
       _updateDownloading = true;
       _updateProgress = 0;
@@ -331,13 +333,14 @@ class _ClosetHomeState extends State<ClosetHome> {
       await for (final chunk in req.stream) {
         sink.add(chunk);
         got += chunk.length;
-        if (total > 0) setState(() => _updateProgress = got / total);
+        if (total > 0) { setState(() => _updateProgress = got / total); _setProgress('Update: downloading… ${(got / total * 100).toStringAsFixed(0)}%', got / total); }
       }
       await sink.close();
       // Verify before launching: exact name, size, MZ header, and
       // SHA-256 against GitHub's digest. A redirect/error page or a
       // truncated/tampered file must never be run as an installer,
       // and must never exit the app.
+      _setProgress('Update: verifying download…', 0.95);
       final verified = await RustBridge.verifyDownload(
         dest.path,
         name,
@@ -350,6 +353,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       }
       setState(() =>
           _updateStatus = 'Verified $name — installing silently, Utility Closet will relaunch…');
+      _setProgress('Update: installing silently, will relaunch…', 1);
       final launched = await RustBridge.launchInstaller(dest.path,
           fingerprint: (info['fingerprint'] ?? '').toString(), silent: true);
       if (launched['ok'] != true) throw StateError('Installer launch failed');
@@ -357,6 +361,9 @@ class _ClosetHomeState extends State<ClosetHome> {
       // if that fails), records the asset fingerprint, and relaunches.
       exit(0);
     } catch (e) {
+      _setProgress('', 0);
+      await _surfaceFailure('Update failed',
+          '$e\n\nYou can run the downloaded installer yourself or grab it from the releases page. See the Log.');
       setState(() {
         _updateDownloading = false;
         _updateStatus =
@@ -593,23 +600,41 @@ class _ClosetHomeState extends State<ClosetHome> {
     }
   }
 
-  Future<void> _runBusy(Future<void> Function() fn) async {
+  // Every long operation runs through here: labeled progress bar
+  // while it works, then a completion popup (success or failure).
+  // Operations with their own detailed dialog set _suppressDone.
+  Future<void> _runBusy(Future<void> Function() fn,
+      {String? label, String? done}) async {
     if (_busy) return;
-    setState(() => _busy = true);
+    _suppressDone = false;
+    setState(() {
+      _busy = true;
+      _progressLabel = label;
+      _progressValue = null; // indeterminate until a step sets it
+    });
+    Object? error;
     try {
       await fn();
     } catch (e) {
-      _logLine('Failed: $e');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _progressLabel = null;
-          _progressValue = null;
-        });
-      }
+      error = e;
+    }
+    if (mounted) {
+      setState(() {
+        _busy = false;
+        _progressLabel = null;
+        _progressValue = null;
+      });
+    }
+    if (error != null) {
+      await _surfaceFailure('${label ?? 'Operation'} failed',
+          '$error\n\nSee the Log page for detail (Copy Log there if you need to troubleshoot).');
+    } else if (done != null && !_suppressDone) {
+      _logLine(done);
+      await _infoDialog(done, 'Done. Detail is in the Log.');
     }
   }
+
+  void _ownDialog() => _suppressDone = true;
 
   // --- Drives ---
   void _setProgress(String label, double value) {
@@ -622,6 +647,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Future<void> _mapDrives() => _runBusy(() async {
+        _setProgress('Mapping drives/locations…', 0.3);
         final r = await RustBridge.mapDrives(_drives);
         _logLines(r['log']);
         if (r['drives'] is List) {
@@ -631,18 +657,21 @@ class _ClosetHomeState extends State<ClosetHome> {
                 .toList();
           });
         }
+        _setProgress('Saving network list…', 0.85);
         await RustBridge.saveConfig(_drives);
         if ((r['mapped'] ?? 0) is int && (r['mapped'] as int) > 0) {
           _logLine('Network list saved for next time.');
         }
-      });
+      }, label: 'Mapping drives', done: 'Drive mapping — done');
 
   Future<void> _disconnect() => _runBusy(() async {
+        _setProgress('Disconnecting drives/locations…', 0.5);
         final r = await RustBridge.disconnectDrives(_drives);
         _logLines(r['log']);
-      });
+      }, label: 'Disconnecting drives', done: 'Disconnect — done');
 
   Future<void> _loadExisting() => _runBusy(() async {
+        _setProgress('Detecting existing drives/locations…', 0.5);
         final r = await RustBridge.loadExisting(_drives);
         _logLines(r['log']);
         if (r['drives'] is List) {
@@ -652,61 +681,85 @@ class _ClosetHomeState extends State<ClosetHome> {
                 .toList();
           });
         }
-      });
+      }, label: 'Detecting existing drives', done: 'Existing drives loaded — done');
 
   // --- Printers ---
-  Future<void> _refreshPrinters() => _runBusy(() async {
-        final r = await RustBridge.refreshPrinters();
-        _logLines(r['log']);
-        if (r['printers'] is List) {
-          setState(() {
-            _printers =
-                (r['printers'] as List).map((e) => e.toString()).toList();
-            _selectedPrinter = null;
-          });
-        }
+  Future<void> _refreshPrintersInner() async {
+    final r = await RustBridge.refreshPrinters();
+    _logLines(r['log']);
+    if (r['printers'] is List) {
+      setState(() {
+        _printers =
+            (r['printers'] as List).map((e) => e.toString()).toList();
+        _selectedPrinter = null;
       });
+    }
+  }
+
+  Future<void> _refreshPrinters() => _runBusy(() async {
+        _setProgress('Refreshing printer list…', 0.5);
+        await _refreshPrintersInner();
+      }, label: 'Refreshing printers', done: 'Printer list refreshed — done');
 
   Future<void> _addPrinters() => _runBusy(() async {
         final paths =
             _printerRows.map((p) => p.trim()).where((p) => p.isNotEmpty).toList();
         if (paths.isEmpty) {
+          _ownDialog();
           _logLine('Enter a printer path first (e.g. \\\\SERVER\\Printer).');
+          await _infoDialog('No printer path',
+              'Enter a printer path first (e.g. \\\\SERVER\\Printer), then Add Printers.');
           return;
         }
-        final r = await RustBridge.addPrinters(paths);
-        _logLines(r['log']);
-        await _refreshPrinters();
-      });
+        for (var i = 0; i < paths.length; i++) {
+          _setProgress('Adding printer ${i + 1} of ${paths.length}: ${paths[i]}…',
+              (i + 0.5) / (paths.length + 1));
+          final r = await RustBridge.addPrinters([paths[i]]);
+          _logLines(r['log']);
+        }
+        _setProgress('Refreshing printer list…', 0.95);
+        await _refreshPrintersInner();
+      }, label: 'Adding printers', done: 'Printers added — done');
 
   Future<void> _removePrinter() => _runBusy(() async {
         final idx = _selectedPrinter;
         if (idx == null || idx >= _printers.length) {
+          _ownDialog();
           _logLine('Select a printer from the list first.');
+          await _infoDialog(
+              'No printer selected', 'Select a printer from the list first.');
           return;
         }
+        _setProgress('Removing ${_printers[idx]}…', 0.4);
         final r = await RustBridge.removePrinter(_printers[idx]);
         _logLines(r['log']);
-        await _refreshPrinters();
-      });
+        _setProgress('Refreshing printer list…', 0.9);
+        await _refreshPrintersInner();
+      }, label: 'Removing printer', done: 'Printer removed — done');
 
   Future<void> _setDefaultPrinter() => _runBusy(() async {
         final idx = _selectedPrinter;
         if (idx == null || idx >= _printers.length) {
+          _ownDialog();
           _logLine('Select a printer from the list first.');
+          await _infoDialog(
+              'No printer selected', 'Select a printer from the list first.');
           return;
         }
+        _setProgress('Setting ${_printers[idx]} as default…', 0.5);
         final r = await RustBridge.setDefaultPrinter(_printers[idx]);
         _logLines(r['log']);
-      });
+      }, label: 'Setting default printer', done: 'Default printer set — done');
 
   // --- Backup ---
   Future<void> _exportBackup() => _runBusy(() async {
+        _setProgress('Exporting backup (drives, printers, monitors)…', 0.5);
         final r = await RustBridge.exportBackup(_drives, _printerRows);
         _logLines(r['log']);
-      });
+      }, label: 'Exporting backup', done: 'Backup exported — done');
 
   Future<void> _importBackup() => _runBusy(() async {
+        _setProgress('Importing backup…', 0.5);
         final r = await RustBridge.importBackup();
         _logLines(r['log']);
         if (r['drives'] is List) {
@@ -724,44 +777,52 @@ class _ClosetHomeState extends State<ClosetHome> {
             _printerVersion++;
           });
         }
-      });
+      }, label: 'Importing backup', done: 'Backup imported — done');
 
   Future<void> _detectMonitors() => _runBusy(() async {
+        _setProgress('Detecting monitors…', 0.5);
         final r = await RustBridge.detectMonitors();
         _logLines(r['log']);
         final summary = (r['summary'] ?? r['text'] ?? '').toString();
         if (summary.isNotEmpty) {
           setState(() => _monitorsText = summary);
         }
-      });
+      }, label: 'Detecting monitors', done: 'Monitors detected — done');
 
   Future<void> _applyMonitorLayout() => _runBusy(() async {
+        _setProgress('Applying saved monitor layout…', 0.5);
         final r = await RustBridge.applyMonitorLayoutFile();
         _logLines(r['log']);
-      });
+      }, label: 'Applying monitor layout', done: 'Monitor layout applied — done');
 
   Future<void> _deleteBackups() => _runBusy(() async {
+        _setProgress('Deleting backup files…', 0.5);
         final r = await RustBridge.deleteBackups();
         _logLines(r['log']);
-      });
+      }, label: 'Deleting backups', done: 'Backups deleted — done');
 
   // --- Repairs ---
   Future<void> _runSfc() => _runBusy(() async {
+        _setProgress('Running sfc /scannow (can take a while)…', 0.5);
         final r = await RustBridge.runSfc();
         _logLines(r['log']);
-      });
+      }, label: 'System File Checker', done: 'System File Checker — done');
 
   Future<void> _runDism(List<String> args, String label) => _runBusy(() async {
+        _setProgress('DISM $label (can take a while)…', 0.5);
         final r = await RustBridge.runDism(args, label);
         _logLines(r['log']);
-      });
+      }, label: 'DISM $label', done: 'DISM $label — done');
 
   Future<void> _clearDisplayCache() => _runBusy(() async {
+        _setProgress('Clearing display cache…', 0.5);
         final r = await RustBridge.clearDisplayCache();
         _logLines(r['log']);
-      });
+      }, label: 'Clearing display cache', done: 'Display cache cleared — done');
 
   Future<void> _rebuildIconCache() => _runBusy(() async {
+        _ownDialog(); // reboot prompt below is the completion popup
+        _setProgress('Rebuilding icon cache…', 0.5);
         final r = await RustBridge.rebuildIconCache();
         _logLines(r['log']);
         // egui then offered a Reboot confirm dialog.
@@ -771,7 +832,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           'Icon cache cleared. Restart now to finish rebuilding?',
         );
         if (yes == true) await RustBridge.reboot();
-      });
+      }, label: 'Rebuilding icon cache');
 
   Future<bool?> _confirmDialog(String title, String text) {
     return showDialog<bool>(
@@ -794,6 +855,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   // Surface a failure in the app (dialog) and write a detailed
   // log entry for troubleshooting. Log page has Copy Log.
   Future<void> _surfaceFailure(String title, String detail) async {
+    _ownDialog();
     _logLine('ERROR: $title');
     for (final line in detail.split('\n')) {
       if (line.trim().isNotEmpty) _logLine('  $line');
@@ -832,6 +894,7 @@ class _ClosetHomeState extends State<ClosetHome> {
 
   // --- Annoyances ---
   Future<void> _toggleForced(bool on) => _runBusy(() async {
+        _setProgress('Force shutdown: applying…', 0.5);
         final r = await RustBridge.applyForcedShutdown(on);
         _logLines(r['log']);
         if (r['ok'] == true) {
@@ -840,10 +903,14 @@ class _ClosetHomeState extends State<ClosetHome> {
             _forcedShutdown = on;
             _instantClose = st?['instant_close_frozen'] == true;
           });
+        } else {
+          await _surfaceFailure('Force shutdown failed',
+              'The registry change did not succeed, so the toggle was left unchanged. See the Log.');
         }
-      });
+      }, label: 'Force shutdown', done: 'Force shutdown ${on ? 'on' : 'off'} — done');
 
   Future<void> _toggleInstant(bool on) => _runBusy(() async {
+        _setProgress('Instant close: applying…', 0.5);
         final r = await RustBridge.applyInstantClose(on);
         _logLines(r['log']);
         if (r['ok'] == true) {
@@ -852,18 +919,26 @@ class _ClosetHomeState extends State<ClosetHome> {
             _instantClose = on;
             _forcedShutdown = st?['forced_shutdown'] == true;
           });
+        } else {
+          await _surfaceFailure('Instant close failed',
+              'The registry change did not succeed, so the toggle was left unchanged. See the Log.');
         }
-      });
+      }, label: 'Instant close', done: 'Instant close ${on ? 'on' : 'off'} — done');
 
   Future<void> _toggleWelcome(bool on) => _runBusy(() async {
+        _setProgress('Welcome experience: applying…', 0.5);
         final r = await RustBridge.applyWelcome(on);
         _logLines(r['log']);
         if (r['ok'] == true) {
           setState(() => _welcome = on);
+        } else {
+          await _surfaceFailure('Welcome experience failed',
+              'The registry change did not succeed, so the toggle was left unchanged. See the Log.');
         }
-      });
+      }, label: 'Welcome experience', done: 'Welcome experience ${on ? 'on' : 'off'} — done');
 
   Future<void> _toggleTray(bool on) => _runBusy(() async {
+        _ownDialog();
         _setProgress('Tray icons: applying…', 0.3);
         var r = await RustBridge.applyTray(on);
         _logLines(r['log']);
@@ -904,9 +979,10 @@ class _ClosetHomeState extends State<ClosetHome> {
               'The registry change did not succeed or verify, so the toggle was left unchanged.\n\n'
               'Tried EnableAutoTray, NoAutoTrayNotify, and IsPromoted on every NotifyIconSettings entry.');
         }
-      });
+      }, label: 'Tray icons');
 
   Future<void> _toggleCopilot(bool on) => _runBusy(() async {
+        _ownDialog();
         _setProgress('Copilot: applying policy…', 0.1);
         final r = await RustBridge.applyCopilot(on);
         // Rust log here is only "policy cleared/set" — the egui UI
@@ -1021,7 +1097,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               'Tried to write: HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot\\TurnOffWindowsCopilot = ${on ? '0 (on)' : '1 (off)'} and HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\ShowCopilotButton = ${on ? '1' : '0'}.\n\n'
               'Check: the app is running as Administrator (HKLM policy needs it). A managed/work PC policy may also override these values.');
         }
-      });
+      }, label: 'Microsoft Copilot');
 
   Future<void> _promptRestartExplorer(String why) async {
     final yes = await _confirmDialog('Restart Explorer?',
@@ -1036,6 +1112,8 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Future<void> _toggleClassicMenu(bool on) => _runBusy(() async {
+        _ownDialog();
+        _setProgress('Classic context menu: applying…', 0.5);
         final r = await RustBridge.applyClassicMenu(on);
         _logLines(r['log']);
         if (r['ok'] == true) {
@@ -1052,9 +1130,10 @@ class _ClosetHomeState extends State<ClosetHome> {
               'reg add "HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32" /ve /d "" /f\n'
               'then restart Explorer. To undo: reg delete "HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" /f');
         }
-      });
+      }, label: 'Classic context menu');
 
   Future<void> _resetDefaults() => _runBusy(() async {
+        _setProgress('Resetting annoyances to Windows defaults (Copilot reinstall can take a few minutes)…', 0.3);
         final beforeTray = _trayAll;
         final beforeCopilot = _copilot;
         final beforeClassic = _classicMenu;
@@ -1072,10 +1151,103 @@ class _ClosetHomeState extends State<ClosetHome> {
         });
         if (beforeTray != _trayAll || beforeCopilot != _copilot || beforeClassic != _classicMenu) {
           _logLine('Restarting Explorer so the taskbar picks up the reset (the taskbar will briefly disappear and come back).');
+          _setProgress('Restarting Explorer…', 0.9);
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
         }
+      }, label: 'Reset to defaults', done: 'Reset to Windows defaults — done');
+
+
+  // Audit: are the checked toggles still actually in effect?
+  // Intended state is recorded on every flip (Rust side); audit
+  // compares it against the full registry/system values, reports
+  // pass/drift per toggle, and offers to reapply drifted ones.
+  Future<void> _audit({bool afterReapply = false}) async {
+    Map<String, dynamic>? result;
+    await _runBusy(() async {
+      _ownDialog();
+      _setProgress('Audit: checking registry values…', 0.3);
+      result = await RustBridge.auditAnnoyances({
+        'forced_shutdown': _forcedShutdown,
+        'instant_close_frozen': _instantClose,
+        'welcome_experience_on': _welcome,
+        'show_all_tray_icons': _trayAll,
+        'copilot_enabled': _copilot,
+        'classic_context_menu': _classicMenu,
       });
+      _setProgress('Audit: checking Copilot app/pin and tray icons…', 0.8);
+    }, label: 'Audit');
+    final r = result;
+    if (r == null || !mounted) return;
+    final items = (r['items'] as List? ?? const [])
+        .map((i) => Map<String, dynamic>.from(i as Map))
+        .toList();
+    // Checked = intended, even where reality drifted.
+    setState(() {
+      for (final i in items) {
+        final intended = i['intended'] == true;
+        switch (i['id']) {
+          case 'forced_shutdown': _forcedShutdown = intended; break;
+          case 'instant_close_frozen': _instantClose = intended; break;
+          case 'welcome_experience_on': _welcome = intended; break;
+          case 'show_all_tray_icons': _trayAll = intended; break;
+          case 'copilot_enabled': _copilot = intended; break;
+          case 'classic_context_menu': _classicMenu = intended; break;
+        }
+      }
+    });
+    final lines = <String>[];
+    for (final i in items) {
+      final ok = i['ok'] == true;
+      lines.add('${ok ? '✓' : '✗ DRIFT'} ${i['name']} — intended ${i['intended'] == true ? 'on' : 'off'}');
+      _logLine('Audit ${ok ? '✓' : '✗ DRIFT'} ${i['name']} (intended ${i['intended'] == true ? 'on' : 'off'})');
+      for (final c in (i['checks'] as List? ?? const [])) {
+        final cm = Map<String, dynamic>.from(c as Map);
+        lines.add('    ${cm['ok'] == true ? '✓' : '✗'} ${cm['name']}: ${cm['detail']}');
+        _logLine('  Audit check ${cm['ok'] == true ? '✓' : '✗'} ${cm['name']}: ${cm['detail']}');
+      }
+    }
+    final drifted = (r['drifted'] as List? ?? const []).map((e) => e.toString()).toList();
+    if (drifted.isEmpty) {
+      _logLine('Audit: everything checked is still in effect.');
+      await _infoDialog('Audit — all in effect ✓',
+          'Everything checked is still in effect:\n\n${lines.join('\n')}');
+      return;
+    }
+    _logLine('ERROR: Audit found drift in: ${drifted.join(', ')}');
+    final reapply = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(afterReapply ? 'Audit — still drifted' : 'Audit — drift found'),
+        content: SingleChildScrollView(
+            child: Text('These settings are no longer fully in effect '
+                '(a Windows update can reset them):\n\n${lines.join('\n')}')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Leave it')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Reapply drifted')),
+        ],
+      ),
+    );
+    if (reapply != true) return;
+    // Reapply through the normal toggle flows (progress + popups).
+    // Forced/instant share timeouts: apply as a pair, instant wins.
+    if (drifted.contains('instant_close_frozen') || drifted.contains('forced_shutdown')) {
+      if (_instantClose) {
+        await _toggleInstant(true);
+      } else {
+        await _toggleForced(_forcedShutdown);
+      }
+    }
+    if (drifted.contains('welcome_experience_on')) await _toggleWelcome(_welcome);
+    if (drifted.contains('show_all_tray_icons')) await _toggleTray(_trayAll);
+    if (drifted.contains('copilot_enabled')) await _toggleCopilot(_copilot);
+    if (drifted.contains('classic_context_menu')) await _toggleClassicMenu(_classicMenu);
+    await _audit(afterReapply: true);
+  }
 
   void _showAbout() {
     showDialog(
@@ -1098,6 +1270,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             '• Windows Annoyances Reset to defaults\n'
             '• Microsoft Copilot enable/disable toggle (off uninstalls the app, on reinstalls it)\n'
             '• Classic Windows 11 context menu toggle (full right-click menu, no Shift needed)\n'
+            '• Audit button: checks every checked toggle is still in effect, offers to reapply drifted ones\n'
             '• Backup & restore (drives, printers, monitor layout) to Documents\\Utility Closet\n'
             '• Auto-update on opening (new versions and same-version patched builds), verified download, silent install + relaunch\n'
             '• Sidebar navigation + Overview dashboard',
@@ -1533,8 +1706,20 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Note: this is per-user and fully reversible. A major Windows update could reset it, in which case just flip the toggle again.',
         _toggleClassicMenu,
       ),
-      ElevatedButton(
-          onPressed: _resetDefaults, child: const Text('Reset to defaults')),
+      Row(children: [
+        ElevatedButton(
+            onPressed: () => _audit(),
+            child: const Text('Audit — still in effect?')),
+        const SizedBox(width: 8),
+        ElevatedButton(
+            onPressed: _resetDefaults, child: const Text('Reset to defaults')),
+      ]),
+      const Padding(
+        padding: EdgeInsets.only(top: 6, bottom: 6),
+        child: Text(
+            'Audit checks every toggle above against the actual registry/system values (Windows updates can quietly reset them) and offers to reapply anything that drifted.',
+            style: TextStyle(fontSize: 12)),
+      ),
       const ExpansionTile(
         title: Text('About Reset to defaults', style: TextStyle(fontSize: 13)),
         tilePadding: EdgeInsets.zero,
@@ -1746,8 +1931,9 @@ class _ClosetHomeState extends State<ClosetHome> {
                       ),
                     ),
                   const SizedBox(height: 4),
-                  if (_busy) ...[
-                    LinearProgressIndicator(value: _progressValue),
+                  if (_busy || _updateDownloading) ...[
+                    LinearProgressIndicator(
+                        value: _updateDownloading ? _updateProgress : _progressValue),
                     if (_progressLabel != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),

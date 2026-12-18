@@ -190,6 +190,10 @@ class RustBridge {
   static Future<Map<String, dynamic>> resetDefaults() =>
       _isoNoArg('uc_reset_defaults');
 
+  static Future<Map<String, dynamic>> auditAnnoyances(
+          Map<String, dynamic> current) =>
+      _iso('uc_audit_annoyances', jsonEncode(current));
+
   static Future<Map<String, dynamic>> checkUpdate(String currentVersion,
           {bool manual = false}) =>
       _iso('uc_check_update',

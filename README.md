@@ -32,6 +32,16 @@ desktop shortcuts and an uninstaller.
   <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
+## What's new in v1.2.2
+
+Audit button under Windows Annoyances: checks every checked toggle
+against the actual registry and system values, since a Windows
+update can quietly reset them. It reports pass or drift per toggle
+and offers to reapply anything that drifted. Long operations
+everywhere (drives, printers, repairs, resets, updates, toggles)
+now show a labeled progress bar and a completion popup, success
+or failure.
+
 ## What's new in v1.2.1
 
 Classic context menu toggle under Windows Annoyances: right-click
