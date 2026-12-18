@@ -1821,6 +1821,76 @@ fn unpin_copilot_from_taskbar() -> bool {
     removed
 }
 
+
+/// Is a Copilot shortcut sitting in the pinned-taskbar folder?
+fn copilot_pin_present() -> bool {
+    let appdata = match std::env::var("APPDATA") {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let dir = std::path::Path::new(&appdata)
+        .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name.contains("copilot") && name.ends_with(".lnk")
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Post-action verification for the Copilot toggle: check the
+/// policy, the app, and the taskbar pin against the state the
+/// user asked for. Pure so it can be unit-tested; the caller
+/// feeds it freshly read values.
+fn copilot_checks(on: bool, policy_enabled: bool, app_present: bool, pin_present: bool) -> Vec<(String, bool, String)> {
+    vec![
+        (
+            "Policy".to_string(),
+            policy_enabled == on,
+            if on {
+                "TurnOffWindowsCopilot cleared (Copilot allowed)".to_string()
+            } else {
+                "TurnOffWindowsCopilot set (Copilot off)".to_string()
+            },
+        ),
+        (
+            "App".to_string(),
+            app_present == on,
+            if on {
+                "Copilot app present".to_string()
+            } else {
+                "Copilot app absent".to_string()
+            },
+        ),
+        (
+            "Taskbar pin".to_string(),
+            pin_present == on,
+            if on {
+                "Copilot pin in the pinned-taskbar folder".to_string()
+            } else {
+                "No Copilot pin in the pinned-taskbar folder".to_string()
+            },
+        ),
+    ]
+}
+
+fn verify_copilot_json(on: bool) -> serde_json::Value {
+    let checks = copilot_checks(
+        on,
+        is_copilot_enabled(),
+        copilot_still_present(),
+        copilot_pin_present(),
+    );
+    let all_ok = checks.iter().all(|(_, ok, _)| *ok);
+    serde_json::json!({
+        "ok": all_ok,
+        "checks": checks.iter().map(|(name, ok, detail)| {
+            serde_json::json!({ "name": name, "ok": ok, "detail": detail })
+        }).collect::<Vec<_>>(),
+    })
+}
+
 /// Best-effort re-pin after turning Copilot back on. Windows has
 /// no supported pin API, so this drops a Copilot shortcut into
 /// the pinned-taskbar folder (copied from the Start Menu if one
@@ -2617,6 +2687,12 @@ pub extern "C" fn uc_repin_copilot_to_taskbar(_input: *const c_char) -> *mut c_c
 }
 
 #[no_mangle]
+pub extern "C" fn uc_verify_copilot(input: *const c_char) -> *mut c_char {
+    let on = parse_bool_input(&cstr_to_string(input));
+    json_ptr(verify_copilot_json(on))
+}
+
+#[no_mangle]
 pub extern "C" fn uc_reset_defaults(_input: *const c_char) -> *mut c_char {
     let (log, states, explorer_restart_needed) = reset_defaults_vec();
     json_ptr(serde_json::json!({
@@ -2726,6 +2802,18 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_checks_match_requested_state() {
+        assert!(copilot_checks(true, true, true, true).iter().all(|(_, ok, _)| *ok));
+        assert!(copilot_checks(false, false, false, false).iter().all(|(_, ok, _)| *ok));
+        // App still present after turning off: only the App check fails.
+        let c = copilot_checks(false, false, true, false);
+        assert!(c[0].1 && !c[1].1 && c[2].1);
+        // Pin missing after turning on: only the pin check fails.
+        let c = copilot_checks(true, true, true, false);
+        assert!(c[0].1 && c[1].1 && !c[2].1);
+    }
 
     #[test]
     fn sanitize_location_name_replaces_forbidden_chars() {

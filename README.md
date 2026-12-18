@@ -40,6 +40,11 @@ Reversible, and it asks before restarting Explorer. Also, turning
 Copilot back on now verifies the app actually reinstalled and tries
 to restore its taskbar pin.
 
+Patched 2026-12-18: the Copilot toggle now checks its work when it
+finishes (policy, app, taskbar pin) and shows a completion prompt
+listing each check. A failed check shows what went wrong and writes
+the details to the Log.
+
 ## What's new in v1.2.0
 
 Self-update, borrowed from my Homestead app. On opening, the app checks

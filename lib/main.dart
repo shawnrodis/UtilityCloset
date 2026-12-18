@@ -797,6 +797,22 @@ class _ClosetHomeState extends State<ClosetHome> {
     );
   }
 
+  Future<void> _infoDialog(String title, String text) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(child: Text(text)),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+
   // --- Annoyances ---
   Future<void> _toggleForced(bool on) => _runBusy(() async {
         final r = await RustBridge.applyForcedShutdown(on);
@@ -850,6 +866,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         if (r['ok'] != true) _logLines(r['log']);
         if (r['ok'] == true) {
           setState(() => _copilot = on);
+          final notes = <String>[];
           if (on) {
             _logLine('Microsoft Copilot ON: policy cleared — reinstalling the Copilot app (winget, needs internet; this can take a few minutes and the app may pause).');
             final m = await RustBridge.installCopilot();
@@ -859,8 +876,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             }
             final installMsg = (m['message'] ?? '').toString();
             if (installMsg.contains('did not confirm')) {
-              await _surfaceFailure(
-                  'Copilot restore incomplete',
+              notes.add('App reinstall could not be verified.\n'
                   'The policy was cleared, but the Copilot app reinstall could not be verified.\n\n'
                   'Tried winget install for: Microsoft.Copilot_8wekyb3d8bbwe, Microsoft.Copilot, and by name "Copilot" (silent, agreements accepted), then checked whether the app is present. It was not confirmed present.\n\n'
                   'Check: internet connection, winget works (run "winget --version"), and no policy blocks the Microsoft Store. You can also install "Microsoft Copilot" from the Microsoft Store manually, then flip this toggle off and on again.');
@@ -871,8 +887,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             } else if (pin['result'] == 'created') {
               _logLine('Copilot taskbar pin recreated (best-effort — if the icon does not come back after Explorer restarts, pin it from Start).');
             } else {
-              await _surfaceFailure(
-                  'Copilot taskbar pin not restored',
+              notes.add('Taskbar pin could not be recreated.\n'
                   'Copilot itself was restored (policy cleared, app reinstall attempted), but the taskbar pin could not be recreated.\n\n'
                   'Tried: copying a Copilot shortcut from the Start Menu into the pinned-taskbar folder, then creating an AppsFolder shortcut (shell:AppsFolder\\Microsoft.Copilot_8wekyb3d8bbwe!App) there. Windows has no supported pin API, so this step is best-effort.\n\n'
                   'Fix: open Start, find Copilot, right-click it and choose "Pin to taskbar".');
@@ -886,8 +901,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             }
             final uninstallMsg = (m['message'] ?? '').toString();
             if (uninstallMsg.contains('did not confirm')) {
-              await _surfaceFailure(
-                  'Copilot removal incomplete',
+              notes.add('App removal could not be verified.\n'
                   'The policy was set, but the Copilot app is still present.\n\n'
                   'Tried: winget uninstall (Microsoft.Copilot_8wekyb3d8bbwe, Microsoft.Copilot, by name), the Programs and Features uninstaller for the exact "Copilot" entry, and AppxPackage removal, checking presence after each.\n\n'
                   'If an uninstall dialog appeared, answer Yes. Otherwise uninstall Copilot in Programs and Features (select Copilot > Uninstall), which shows the same dialog.');
@@ -902,6 +916,39 @@ class _ClosetHomeState extends State<ClosetHome> {
           _logLine('Restarting Explorer so the taskbar picks this up (the taskbar will briefly disappear and come back).');
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
+          // Check the work before claiming done.
+          final v = await RustBridge.verifyCopilot(on);
+          final checks = (v['checks'] as List? ?? const [])
+              .map((c) => Map<String, dynamic>.from(c as Map))
+              .toList();
+          final lines = checks
+              .map((c) =>
+                  '${c['ok'] == true ? '✓' : '✗'} ${c['name']}: ${c['detail']}')
+              .toList();
+          for (final line in lines) {
+            _logLine('Copilot check — $line');
+          }
+          final title =
+              on ? 'Copilot is on' : 'Copilot is off';
+          if (v['ok'] == true && notes.isEmpty) {
+            _logLine('Microsoft Copilot ${on ? 'ON' : 'OFF'}: done, all checks passed.');
+            await _infoDialog(
+                '$title — done',
+                'Checked after applying:\n\n${lines.join('\n')}');
+          } else {
+            final detail = StringBuffer()
+              ..writeln('Checked after applying:')
+              ..writeln()
+              ..writeln(lines.join('\n'));
+            if (notes.isNotEmpty) {
+              detail
+                ..writeln()
+                ..writeln(notes.join('\n\n'));
+            }
+            await _surfaceFailure(
+                'Copilot ${on ? 'restore' : 'removal'} incomplete',
+                detail.toString().trim());
+          }
         } else {
           await _surfaceFailure(
               'Copilot setting failed',
