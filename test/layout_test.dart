@@ -35,11 +35,11 @@ Future<void> goToTab(WidgetTester tester, String label) async {
 void main() {
   test('uniform fit-to-window scale from window size alone', () {
     // Design size (tallest section) = 100%.
-    expect(uiScaleForSize(1040, 950), 1.0);
+    expect(uiScaleForSize(1040, 980), 1.0);
     // Maximized: height is the limiter, grows past 100%.
-    expect(uiScaleForSize(2560, 1440), closeTo(1440 / 950, 0.001));
+    expect(uiScaleForSize(2560, 1440), closeTo(1440 / 980, 0.001));
     // Small window: scales down so everything stays visible.
-    expect(uiScaleForSize(800, 500), closeTo(500 / 950, 0.001));
+    expect(uiScaleForSize(800, 500), closeTo(500 / 980, 0.001));
     // Narrow but tall: width is the limiter.
     expect(uiScaleForSize(700, 1600), closeTo(700 / 1040, 0.001));
     // Floor and ceiling.
