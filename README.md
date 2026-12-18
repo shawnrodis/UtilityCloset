@@ -45,10 +45,11 @@ everywhere (drives, printers, repairs, resets, updates, toggles)
 now show a labeled progress bar and a completion popup, success
 or failure.
 
-Patched 2026-12-18: the UI auto-scales with the window, like
-Homestead. Shrinking the window scales everything down
-proportionally (floor 65% for readability) so it stays in view;
-maximizing grows it slightly (ceiling 115%).
+Patched 2026-12-18: the UI scales to fit the window, both
+width and height, so everything in a section stays visible at
+any size with no scrolling. Cards stretch to fill the window;
+shrinking scales everything down proportionally, maximizing
+scales it up.
 
 ## What's new in v1.2.1
 

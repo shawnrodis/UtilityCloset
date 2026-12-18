@@ -34,6 +34,21 @@ import 'rust_bridge.dart';
 const String appVersion = '1.2.2';
 const Color teal = Color(0xFF00808C);
 
+// Fit-to-window scaling: everything in the section stays visible
+// at any window size, no scrolling. Scale is the smaller of the
+// width fit (1040px design width) and the height fit (the
+// section's design height), so shrinking the window scales the
+// whole UI down proportionally and maximizing scales it up.
+// Floor 45% keeps it usable in a tiny window; ceiling 160% stops
+// ballooning on a huge monitor. The layout is fluid (cards stretch
+// full width, spacers/cards fill the height), so the capped scale
+// never leaves dead space right or bottom.
+double uiScaleForSize(double width, double height, double designHeight) {
+  final wScale = width / 1040;
+  final hScale = height / designHeight;
+  return (wScale < hScale ? wScale : hScale).clamp(0.45, 1.6);
+}
+
 void main() {
   runApp(const UtilityClosetApp());
 }
@@ -1296,7 +1311,9 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Widget _card(String title, List<Widget> children) {
-    return Card(
+    return SizedBox(
+      width: double.infinity,
+      child: Card(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -1311,6 +1328,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           ],
         ),
       ),
+      ),
     );
   }
 
@@ -1318,7 +1336,7 @@ class _ClosetHomeState extends State<ClosetHome> {
     final configured =
         _drives.where((r) => r.path.trim().isNotEmpty).length;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text('Overview',
             style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
@@ -1331,7 +1349,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               onPressed: () => setState(() => _nav = Nav.drives),
               child: const Text('Open Network Drives & Locations')),
         ]),
-        const SizedBox(height: 12),
+        const Expanded(child: SizedBox(height: 12)),
         _card('Printers', [
           Text('${_printers.length} printer(s) installed (loaded on launch; Refresh List re-scans).'),
           Row(children: [
@@ -1343,7 +1361,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                 child: const Text('Open Printers')),
           ]),
         ]),
-        const SizedBox(height: 12),
+        const Expanded(child: SizedBox(height: 12)),
         _card('Backup & Restore', [
           Text('Backups live in $_backupPath'),
           Row(children: [
@@ -1355,7 +1373,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                 child: const Text('Open Backup')),
           ]),
         ]),
-        const SizedBox(height: 12),
+        const Expanded(child: SizedBox(height: 12)),
         _card('Windows Annoyances', [
           Text(
               'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'}'),
@@ -1482,7 +1500,8 @@ class _ClosetHomeState extends State<ClosetHome> {
         // the app; the action buttons sit below it in normal flow,
         // never overlapping list items.
         SizedBox(
-          height: (MediaQuery.of(context).size.height -
+          height: (MediaQuery.of(context).size.height /
+                      _currentScale(context) -
                   330 -
                   _printerRows.length * 62)
               .clamp(180.0, 4000.0),
@@ -1755,13 +1774,44 @@ class _ClosetHomeState extends State<ClosetHome> {
           child: const Text('Copy Log')),
       const SizedBox(height: 8),
       SizedBox(
-        height: 600,
+        height: (MediaQuery.of(context).size.height /
+                    _currentScale(context) -
+                220)
+            .clamp(200.0, 4000.0),
         child: SingleChildScrollView(
           child: SelectableText(_log,
               style: const TextStyle(fontFamily: 'monospace')),
         ),
       ),
     ]);
+  }
+
+  // Natural content height per section at 100%, sidebar included
+  // (the sidebar needs ~960). Fit-to-window scaling uses this so
+  // the whole section is visible without scrolling; expanding a
+  // Details section can still scroll, by design.
+  double get _designHeight {
+    switch (_nav) {
+      case Nav.overview:
+        return 960;
+      case Nav.drives:
+        return 960;
+      case Nav.printers:
+        return 960;
+      case Nav.backup:
+        return 960;
+      case Nav.repairs:
+        return 1020;
+      case Nav.annoyances:
+        return 1120;
+      case Nav.log:
+        return 960;
+    }
+  }
+
+  double _currentScale(BuildContext context) {
+    final size = MediaQuery.of(context).size;
+    return uiScaleForSize(size.width, size.height, _designHeight);
   }
 
   Widget _body() {
@@ -1789,16 +1839,16 @@ class _ClosetHomeState extends State<ClosetHome> {
     return RepaintBoundary(
       key: _shotKey,
       child: Scaffold(
-      // Auto-scale with window size, like Homestead: the layout is
-      // designed at 1040x780 (100%). Shrinking the window scales
-      // everything down proportionally so it stays in view instead
-      // of wrapping/clipping; maximizing grows it a little. Floor
-      // 65% keeps text readable, ceiling 115% stops ballooning.
+      // Fit-to-window scale (see uiScaleForSize): both width and
+      // height fit, so everything stays visible at any size. The
+      // SizedBox below is exactly the window size divided by the
+      // scale, and every card stretches to fill it: no dead space
+      // right or bottom, maximized or shrunk.
       body: LayoutBuilder(builder: (context, constraints) {
-        final wScale = constraints.maxWidth / 1040;
-        final hScale = constraints.maxHeight / 780;
-        final raw = wScale < hScale ? wScale : hScale;
-        final scale = raw.clamp(0.65, 1.15);
+        final scale = uiScaleForSize(
+            constraints.maxWidth, constraints.maxHeight, _designHeight);
+        final logicalWidth = constraints.maxWidth / scale;
+        final logicalHeight = constraints.maxHeight / scale;
         return Align(
           alignment: Alignment.topLeft,
           child: Transform.scale(
@@ -1808,13 +1858,16 @@ class _ClosetHomeState extends State<ClosetHome> {
               width: constraints.maxWidth / scale,
               height: constraints.maxHeight / scale,
               child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            width: 210,
+            width: (logicalWidth * 0.2).clamp(200.0, 320.0),
             child: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: logicalHeight),
+                child: IntrinsicHeight(
+                  child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   const Padding(
                     padding: EdgeInsets.all(12),
@@ -1886,6 +1939,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                           onPressed: _openReleasesPage,
                           child: const Text('Open releases page')),
                     ),
+                  const Spacer(),
                   const Divider(),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1920,7 +1974,9 @@ class _ClosetHomeState extends State<ClosetHome> {
                       child: Text(_shotStatus),
                     ),
                   const SizedBox(height: 12),
-                ],
+                  ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -1929,8 +1985,12 @@ class _ClosetHomeState extends State<ClosetHome> {
             child: SingleChildScrollView(
               controller: _contentScroll,
               padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              child: ConstrainedBox(
+                constraints:
+                    BoxConstraints(minHeight: logicalHeight - 24),
+                child: IntrinsicHeight(
+                  child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (_updateInfo != null && !_updateDismissed)
                     Card(
@@ -1970,13 +2030,15 @@ class _ClosetHomeState extends State<ClosetHome> {
                             style: const TextStyle(fontSize: 12)),
                       ),
                   ],
-                  _body(),
+                  Expanded(child: _body()),
                   if (!_started)
                     const Padding(
                       padding: EdgeInsets.all(12),
                       child: Text('Loading…'),
                     ),
-                ],
+                  ],
+                  ),
+                ),
               ),
             ),
           ),

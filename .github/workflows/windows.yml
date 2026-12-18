@@ -22,6 +22,8 @@ jobs:
         run: |
           flutter create --platforms=windows --project-name utility_closet_flutter app
           Copy-Item -Force -Recurse lib/* app/lib/
+          if (Test-Path test) { Copy-Item -Force -Recurse test/* app/test/ }
+          if (Test-Path app/test/widget_test.dart) { Remove-Item app/test/widget_test.dart }
           Copy-Item -Force pubspec.yaml app/pubspec.yaml
           # Admin behaviour (egui used a requireAdministrator manifest):
           # patch the generated runner manifest from asInvoker to
@@ -69,6 +71,7 @@ jobs:
         run: |
           cd app
           flutter pub get
+          flutter test
           flutter build windows --release
       # Prove the built exe really requires elevation: the old
       # silent asInvoker regression must never ship again.
