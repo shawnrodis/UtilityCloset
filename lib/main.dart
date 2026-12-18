@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.2.3';
+const String appVersion = '1.2.4';
 const Color teal = Color(0xFF00808C);
 
 // Fit-to-window scaling: everything stays visible at any window
@@ -242,6 +242,10 @@ class _ClosetHomeState extends State<ClosetHome> {
       _logLine('Utility Closet started (running as Administrator).');
       await _initTray();
       _checkUpdates(silent: true);
+      // Tray app runs for days: re-check periodically so patched
+      // builds are noticed without a restart.
+      Timer.periodic(const Duration(minutes: 10),
+          (_) => _checkUpdates(silent: true));
     } catch (e) {
       _logLine('Startup failed: $e');
     }

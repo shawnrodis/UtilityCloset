@@ -32,6 +32,12 @@ desktop shortcuts and an uninstaller.
   <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
+## What's new in v1.2.4
+
+Fixes the Start with Windows toggle reporting failure when it had
+actually worked, and update checks now repeat while the app sits
+in the tray.
+
 ## What's new in v1.2.3
 
 Resident tray mode: a tray icon is always present while the app
