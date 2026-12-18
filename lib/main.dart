@@ -1596,7 +1596,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         SizedBox(
           height: (MediaQuery.of(context).size.height /
                       _currentScale(context) -
-                  330 -
+                  285 -
                   _printerRows.length * 62)
               .clamp(180.0, 4000.0),
           child: ListView.builder(
@@ -1891,7 +1891,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       SizedBox(
         height: (MediaQuery.of(context).size.height /
                     _currentScale(context) -
-                220)
+                110)
             .clamp(200.0, 4000.0),
         child: SingleChildScrollView(
           child: SelectableText(_log,
