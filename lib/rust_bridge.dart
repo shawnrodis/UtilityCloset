@@ -166,6 +166,9 @@ class RustBridge {
   static Future<Map<String, dynamic>> applyCopilot(bool on) =>
       _iso('uc_apply_copilot_enabled', jsonEncode({'on': on}));
 
+  static Future<Map<String, dynamic>> applyClassicMenu(bool on) =>
+      _iso('uc_apply_classic_context_menu', jsonEncode({'on': on}));
+
   static Future<Map<String, dynamic>> uninstallCopilot() =>
       _isoNoArg('uc_uninstall_copilot_app');
 
@@ -174,6 +177,9 @@ class RustBridge {
 
   static Future<Map<String, dynamic>> unpinCopilot() =>
       _isoNoArg('uc_unpin_copilot_from_taskbar');
+
+  static Future<Map<String, dynamic>> repinCopilot() =>
+      _isoNoArg('uc_repin_copilot_to_taskbar');
 
   static Future<Map<String, dynamic>> resetDefaults() =>
       _isoNoArg('uc_reset_defaults');

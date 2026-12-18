@@ -98,4 +98,4 @@ jobs:
           name: utility-closet-windows
           path: |
             UtilityCloset-Windows.zip
-            installer/UtilityCloset-Setup-v1.2.0.exe
+            installer/UtilityCloset-Setup-v1.2.1.exe

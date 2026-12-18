@@ -156,6 +156,22 @@ fn reg_add(key: &str, name: &str, typ: &str, value: &str) -> bool {
     )
 }
 
+fn reg_add_default(key: &str, value: &str) -> bool {
+    matches!(
+        new_cmd("reg")
+            .args(["add", key, "/ve", "/t", "REG_SZ", "/d", value, "/f"])
+            .status(),
+        Ok(s) if s.success()
+    )
+}
+
+fn reg_delete_key(key: &str) -> bool {
+    matches!(
+        new_cmd("reg").args(["delete", key, "/f"]).status(),
+        Ok(s) if s.success()
+    )
+}
+
 fn reg_query(key: &str, name: &str) -> Result<String, String> {
     let out = new_cmd("reg")
         .args(["query", key, "/v", name])
@@ -590,6 +606,25 @@ fn is_copilot_app_installed() -> bool {
     }
 }
 
+const CLASSIC_MENU_KEY: &str =
+    r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
+
+/// Classic (full) right-click menu on Windows 11. On when the
+/// InprocServer32 default value exists and is empty, which stops
+/// Explorer loading the shortened Windows 11 menu handler.
+fn is_classic_context_menu() -> bool {
+    let key = format!("{CLASSIC_MENU_KEY}\\InprocServer32");
+    match new_cmd("reg").args(["query", &key, "/ve"]).output() {
+        Ok(o) if o.status.success() => {
+            let t = String::from_utf8_lossy(&o.stdout);
+            t.lines().any(|l| {
+                l.contains("REG_SZ") && l.split("REG_SZ").nth(1).map(|v| v.trim().is_empty()).unwrap_or(false)
+            })
+        }
+        _ => false,
+    }
+}
+
 fn get_states_value() -> serde_json::Value {
     serde_json::json!({
         "forced_shutdown": is_forced_shutdown(),
@@ -598,6 +633,7 @@ fn get_states_value() -> serde_json::Value {
         "show_all_tray_icons": is_show_all_tray_icons(),
         "copilot_enabled": is_copilot_enabled(),
         "copilot_app_installed": is_copilot_app_installed(),
+        "classic_context_menu": is_classic_context_menu(),
         "dark_mode": is_dark_mode(),
         "backup_dir": backup_dir().to_string_lossy(),
         "backup_file_path": backup_file_path().to_string_lossy(),
@@ -1593,6 +1629,15 @@ fn apply_copilot_enabled(on: bool) -> bool {
     ok
 }
 
+fn apply_classic_context_menu(on: bool) -> bool {
+    if on {
+        reg_add_default(&format!("{CLASSIC_MENU_KEY}\\InprocServer32"), "")
+    } else {
+        // Already absent counts as off.
+        !is_classic_context_menu() || reg_delete_key(CLASSIC_MENU_KEY)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Copilot app install / uninstall (exact egui sequence)
 // ---------------------------------------------------------------------------
@@ -1719,8 +1764,8 @@ fn install_copilot_app() -> String {
             ])
             .status()
         {
-            if s.success() {
-                return format!("Copilot app reinstalled via winget ({id}).");
+            if s.success() && copilot_still_present() {
+                return format!("Copilot app reinstalled via winget ({id}) and verified present.");
             }
         }
     }
@@ -1735,8 +1780,8 @@ fn install_copilot_app() -> String {
         ])
         .status()
     {
-        if s.success() {
-            return "Copilot app reinstalled via winget (by name).".into();
+        if s.success() && copilot_still_present() {
+            return "Copilot app reinstalled via winget (by name) and verified present.".into();
         }
     }
     "Copilot app reinstall via winget did not confirm — install it from the Microsoft Store (search 'Microsoft Copilot') if it is still missing.".into()
@@ -1776,6 +1821,60 @@ fn unpin_copilot_from_taskbar() -> bool {
     removed
 }
 
+/// Best-effort re-pin after turning Copilot back on. Windows has
+/// no supported pin API, so this drops a Copilot shortcut into
+/// the pinned-taskbar folder (copied from the Start Menu if one
+/// exists, else an AppsFolder shortcut) and lets the Explorer
+/// restart that follows pick it up. Returns "already", "created",
+/// or "failed" — the UI wording says to pin from Start if the
+/// icon does not come back, because this is not guaranteed.
+fn repin_copilot_to_taskbar() -> &'static str {
+    let appdata = match std::env::var("APPDATA") {
+        Ok(v) => v,
+        Err(_) => return "failed",
+    };
+    let dir = std::path::Path::new(&appdata)
+        .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return "failed";
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.contains("copilot") && name.ends_with(".lnk") {
+                return "already";
+            }
+        }
+    }
+    // Prefer a real Start Menu shortcut if the install made one.
+    let mut roots = vec![std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs")];
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push(std::path::Path::new(&pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    for root in &roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.to_lowercase().contains("copilot") && name.to_lowercase().ends_with(".lnk") {
+                    if std::fs::copy(entry.path(), dir.join("Copilot.lnk")).is_ok() {
+                        return "created";
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: shortcut into the AppsFolder entry for the app.
+    let dest = dir.join("Copilot.lnk");
+    let script = format!(
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath = 'explorer.exe'; $s.Arguments = 'shell:AppsFolder\\Microsoft.Copilot_8wekyb3d8bbwe!App'; $s.Save()",
+        dest.to_string_lossy().replace('\'', "")
+    );
+    match run_ps(&script) {
+        Ok(_) if dest.exists() => "created",
+        _ => "failed",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reset to Windows defaults (egui's Reset button, minus the inline
 // Explorer restart — that is reported via explorer_restart_needed
@@ -1787,8 +1886,9 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     let before = get_states_value();
     let tray_before = before["show_all_tray_icons"].as_bool().unwrap_or(false);
     let copilot_before = before["copilot_enabled"].as_bool().unwrap_or(true);
+    let classic_before = before["classic_context_menu"].as_bool().unwrap_or(false);
     log.push(
-        "Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON.".to_string(),
+        "Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF.".to_string(),
     );
     if apply_forced_shutdown(false) {
         // Forced OFF resets HungAppTimeout to 5000, so instant close
@@ -1815,12 +1915,23 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     if apply_copilot_enabled(true) {
         log.push("Microsoft Copilot reset to ON (Windows default: policy cleared, taskbar button back).".to_string());
         log.push(install_copilot_app());
+        log.push(match repin_copilot_to_taskbar() {
+            "already" => "Copilot taskbar pin was already there.".to_string(),
+            "created" => "Copilot taskbar pin recreated (best-effort — if the icon does not come back after Explorer restarts, pin it from Start).".to_string(),
+            _ => "Could not recreate the Copilot taskbar pin — pin it from Start if you want it back.".to_string(),
+        });
     } else {
         log.push("Failed to reset Microsoft Copilot — that toggle was left unchanged.".to_string());
     }
+    if apply_classic_context_menu(false) {
+        log.push("Classic context menu reset to OFF (Windows 11 default menu back).".to_string());
+    } else {
+        log.push("Failed to reset the classic context menu — that toggle was left unchanged.".to_string());
+    }
     let states = get_states_value();
     let explorer_restart_needed = tray_before != states["show_all_tray_icons"].as_bool().unwrap_or(false)
-        || copilot_before != states["copilot_enabled"].as_bool().unwrap_or(true);
+        || copilot_before != states["copilot_enabled"].as_bool().unwrap_or(true)
+        || classic_before != states["classic_context_menu"].as_bool().unwrap_or(false);
     (log, states, explorer_restart_needed)
 }
 
@@ -2472,6 +2583,18 @@ pub extern "C" fn uc_apply_copilot_enabled(input: *const c_char) -> *mut c_char 
 }
 
 #[no_mangle]
+pub extern "C" fn uc_apply_classic_context_menu(input: *const c_char) -> *mut c_char {
+    let on = parse_bool_input(&cstr_to_string(input));
+    json_ptr(apply_toggle_json(
+        on,
+        apply_classic_context_menu,
+        "Classic context menu ON: right-click shows the full menu, no Shift needed (after Explorer restarts).",
+        "Classic context menu OFF: the Windows 11 menu is back, full menu under Show more options (after Explorer restarts).",
+        "Failed to change the context-menu setting — the toggle was left unchanged.",
+    ))
+}
+
+#[no_mangle]
 pub extern "C" fn uc_uninstall_copilot_app(_input: *const c_char) -> *mut c_char {
     let message = uninstall_copilot_app();
     json_ptr(serde_json::json!({ "message": message, "still_present": copilot_still_present() }))
@@ -2486,6 +2609,11 @@ pub extern "C" fn uc_install_copilot_app(_input: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn uc_unpin_copilot_from_taskbar(_input: *const c_char) -> *mut c_char {
     json_ptr(serde_json::json!({ "removed": unpin_copilot_from_taskbar() }))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_repin_copilot_to_taskbar(_input: *const c_char) -> *mut c_char {
+    json_ptr(serde_json::json!({ "result": repin_copilot_to_taskbar() }))
 }
 
 #[no_mangle]

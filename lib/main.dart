@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.2.0';
+const String appVersion = '1.2.1';
 const Color teal = Color(0xFF00808C);
 
 void main() {
@@ -116,6 +116,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _welcome = true;
   bool _trayAll = false;
   bool _copilot = true;
+  bool _classicMenu = false;
   String _backupPath = '';
   String _log = '';
   String _updateStatus = '';
@@ -180,6 +181,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _welcome = states['welcome_experience_on'] != false;
         _trayAll = states['show_all_tray_icons'] == true;
         _copilot = states['copilot_enabled'] != false;
+        _classicMenu = states['classic_context_menu'] == true;
         _backupPath = (states['backup_file_path'] ?? '').toString();
         _drives = drives;
       });
@@ -772,6 +774,29 @@ class _ClosetHomeState extends State<ClosetHome> {
     );
   }
 
+  // Surface a failure in the app (dialog) and write a detailed
+  // log entry for troubleshooting. Log page has Copy Log.
+  Future<void> _surfaceFailure(String title, String detail) async {
+    _logLine('ERROR: $title');
+    for (final line in detail.split('\n')) {
+      if (line.trim().isNotEmpty) _logLine('  $line');
+    }
+    _logLine('  (Copy this from the Log page if you need to troubleshoot or report it.)');
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(child: Text(detail)),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+
   // --- Annoyances ---
   Future<void> _toggleForced(bool on) => _runBusy(() async {
         final r = await RustBridge.applyForcedShutdown(on);
@@ -832,12 +857,40 @@ class _ClosetHomeState extends State<ClosetHome> {
             if ((m['message'] ?? '').toString().isNotEmpty) {
               _logLine((m['message'] ?? '').toString());
             }
+            final installMsg = (m['message'] ?? '').toString();
+            if (installMsg.contains('did not confirm')) {
+              await _surfaceFailure(
+                  'Copilot restore incomplete',
+                  'The policy was cleared, but the Copilot app reinstall could not be verified.\n\n'
+                  'Tried winget install for: Microsoft.Copilot_8wekyb3d8bbwe, Microsoft.Copilot, and by name "Copilot" (silent, agreements accepted), then checked whether the app is present. It was not confirmed present.\n\n'
+                  'Check: internet connection, winget works (run "winget --version"), and no policy blocks the Microsoft Store. You can also install "Microsoft Copilot" from the Microsoft Store manually, then flip this toggle off and on again.');
+            }
+            final pin = await RustBridge.repinCopilot();
+            if (pin['result'] == 'already') {
+              _logLine('Copilot taskbar pin was already there.');
+            } else if (pin['result'] == 'created') {
+              _logLine('Copilot taskbar pin recreated (best-effort — if the icon does not come back after Explorer restarts, pin it from Start).');
+            } else {
+              await _surfaceFailure(
+                  'Copilot taskbar pin not restored',
+                  'Copilot itself was restored (policy cleared, app reinstall attempted), but the taskbar pin could not be recreated.\n\n'
+                  'Tried: copying a Copilot shortcut from the Start Menu into the pinned-taskbar folder, then creating an AppsFolder shortcut (shell:AppsFolder\\Microsoft.Copilot_8wekyb3d8bbwe!App) there. Windows has no supported pin API, so this step is best-effort.\n\n'
+                  'Fix: open Start, find Copilot, right-click it and choose "Pin to taskbar".');
+            }
           } else {
             _logLine("Microsoft Copilot OFF: policy set — uninstalling the Copilot app (the old policy/button alone does not remove the standalone app's taskbar icon).");
             final m = await RustBridge.uninstallCopilot();
             _logLines(m['log']);
             if ((m['message'] ?? '').toString().isNotEmpty) {
               _logLine((m['message'] ?? '').toString());
+            }
+            final uninstallMsg = (m['message'] ?? '').toString();
+            if (uninstallMsg.contains('did not confirm')) {
+              await _surfaceFailure(
+                  'Copilot removal incomplete',
+                  'The policy was set, but the Copilot app is still present.\n\n'
+                  'Tried: winget uninstall (Microsoft.Copilot_8wekyb3d8bbwe, Microsoft.Copilot, by name), the Programs and Features uninstaller for the exact "Copilot" entry, and AppxPackage removal, checking presence after each.\n\n'
+                  'If an uninstall dialog appeared, answer Yes. Otherwise uninstall Copilot in Programs and Features (select Copilot > Uninstall), which shows the same dialog.');
             }
             final u = await RustBridge.unpinCopilot();
             if (u['removed'] == true) {
@@ -850,14 +903,50 @@ class _ClosetHomeState extends State<ClosetHome> {
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
         } else {
-          _logLine('Failed to change the Copilot setting — the toggle was left unchanged.');
+          await _surfaceFailure(
+              'Copilot setting failed',
+              'The Copilot policy change did not succeed, so the toggle was left unchanged and no install/uninstall was attempted.\n\n'
+              'Tried to write: HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot\\TurnOffWindowsCopilot = ${on ? '0 (on)' : '1 (off)'} and HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\ShowCopilotButton = ${on ? '1' : '0'}.\n\n'
+              'Check: the app is running as Administrator (HKLM policy needs it). A managed/work PC policy may also override these values.');
+        }
+      });
+
+  Future<void> _promptRestartExplorer(String why) async {
+    final yes = await _confirmDialog('Restart Explorer?',
+        '$why\n\nRestart Explorer now so it takes effect? The taskbar will briefly disappear and come back. Open File Explorer windows will close.');
+    if (yes == true) {
+      _logLine('Restarting Explorer (the taskbar will briefly disappear and come back).');
+      final e = await RustBridge.restartExplorer();
+      _logLines(e['log']);
+    } else {
+      _logLine('Explorer not restarted — the change applies after the next Explorer restart or sign-in.');
+    }
+  }
+
+  Future<void> _toggleClassicMenu(bool on) => _runBusy(() async {
+        final r = await RustBridge.applyClassicMenu(on);
+        _logLines(r['log']);
+        if (r['ok'] == true) {
+          setState(() => _classicMenu = on);
+          await _promptRestartExplorer(on
+              ? 'Classic context menu is on: right-click will show the full menu directly, no Shift needed.'
+              : 'Classic context menu is off: the Windows 11 menu is back.');
+        } else {
+          await _surfaceFailure(
+              'Classic context menu failed',
+              'The registry change did not succeed, so the toggle was left unchanged.\n\n'
+              'Tried to ${on ? 'create' : 'delete'}: HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32 (empty default value = classic menu on).\n\n'
+              'Check: the app is running as Administrator, and no policy is locking HKCU\\Software\\Classes. You can test manually in an elevated terminal:\n'
+              'reg add "HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32" /ve /d "" /f\n'
+              'then restart Explorer. To undo: reg delete "HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" /f');
         }
       });
 
   Future<void> _resetDefaults() => _runBusy(() async {
         final beforeTray = _trayAll;
         final beforeCopilot = _copilot;
-        _logLine("Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON.");
+        final beforeClassic = _classicMenu;
+        _logLine("Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF.");
         final r = await RustBridge.resetDefaults();
         _logLines(r['log']);
         final s = await RustBridge.getStates();
@@ -867,8 +956,9 @@ class _ClosetHomeState extends State<ClosetHome> {
           _welcome = s['welcome_experience_on'] != false;
           _trayAll = s['show_all_tray_icons'] == true;
           _copilot = s['copilot_enabled'] != false;
+          _classicMenu = s['classic_context_menu'] == true;
         });
-        if (beforeTray != _trayAll || beforeCopilot != _copilot) {
+        if (beforeTray != _trayAll || beforeCopilot != _copilot || beforeClassic != _classicMenu) {
           _logLine('Restarting Explorer so the taskbar picks up the reset (the taskbar will briefly disappear and come back).');
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
@@ -895,6 +985,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             '• Always show all tray icons toggle\n'
             '• Windows Annoyances Reset to defaults\n'
             '• Microsoft Copilot enable/disable toggle (off uninstalls the app, on reinstalls it)\n'
+            '• Classic Windows 11 context menu toggle (full right-click menu, no Shift needed)\n'
             '• Backup & restore (drives, printers, monitor layout) to Documents\\Utility Closet\n'
             '• Auto-update on opening (new versions and same-version patched builds), verified download, silent install + relaunch\n'
             '• Sidebar navigation + Overview dashboard',
@@ -971,7 +1062,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         const SizedBox(height: 12),
         _card('Windows Annoyances', [
           Text(
-              'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'}'),
+              'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'}'),
           ElevatedButton(
               onPressed: () => setState(() => _nav = Nav.annoyances),
               child: const Text('Open Windows Annoyances')),
@@ -1294,13 +1385,20 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Microsoft Copilot in Windows',
         _copilot,
         'Turning it off uninstalls the Microsoft Copilot app in whatever form it is installed — Store app, winget by name, or its Programs and Features uninstaller — and sets the TurnOffWindowsCopilot policy; turning it back on clears the policy and reinstalls the app via winget (needs internet, can take a few minutes). Applying this restarts Explorer — the taskbar will briefly disappear and come back.',
-        'Caveat: this covers the Microsoft Copilot app only, not Microsoft 365 Copilot (a different app, left alone). A major Windows update can occasionally reset policy keys or re-provision the app, so the toggle may need a re-click after one of those. Turning it off also removes the pinned Copilot icon from the taskbar (best-effort, via the pinned-shortcut folder); turning it back on does not re-pin it — re-pin from Start if you want it back.',
+        'Caveat: this covers the Microsoft Copilot app only, not Microsoft 365 Copilot (a different app, left alone). A major Windows update can occasionally reset policy keys or re-provision the app, so the toggle may need a re-click after one of those. Turning it off also removes the pinned Copilot icon from the taskbar (best-effort, via the pinned-shortcut folder); turning it back on reinstalls the app, clears the policy, and makes a best-effort attempt to restore the taskbar pin (Windows has no supported pin API, so if the icon does not come back, pin it from Start).',
         _toggleCopilot,
+      ),
+      _toggleRow(
+        'Classic context menu (full right-click menu)',
+        _classicMenu,
+        'Windows 11 hides the real right-click menu behind "Show more options" unless you Shift+right-click. With this on, right-click shows the full classic menu directly. Turning it off brings the Windows 11 menu back. Either way you will be asked whether to restart Explorer so it takes effect.',
+        'Note: this is per-user and fully reversible. A major Windows update could reset it, in which case just flip the toggle again.',
+        _toggleClassicMenu,
       ),
       ElevatedButton(
           onPressed: _resetDefaults, child: const Text('Reset to defaults')),
       const Text(
-          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, and Microsoft Copilot ON (reinstalled if it was removed). This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
+          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back). This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
     ]);
   }
 

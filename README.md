@@ -32,6 +32,14 @@ desktop shortcuts and an uninstaller.
   <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
+## What's new in v1.2.1
+
+Classic context menu toggle under Windows Annoyances: right-click
+shows the full menu directly, no Shift or "Show more options" needed.
+Reversible, and it asks before restarting Explorer. Also, turning
+Copilot back on now verifies the app actually reinstalled and tries
+to restore its taskbar pin.
+
 ## What's new in v1.2.0
 
 Self-update, borrowed from my Homestead app. On opening, the app checks
@@ -65,8 +73,9 @@ page** instead of being stranded. Older release notes are on the
   after). Icon Cache clears the icon cache and restarts Explorer.
 - **Windows Annoyances:** force shutdown or restart, instantly close
   frozen apps, Windows welcome experience, always show all tray icons,
-  and Microsoft Copilot (off uninstalls the app, on reinstalls it via
-  winget; Microsoft 365 Copilot is left alone). Reset to defaults
+  Microsoft Copilot (off uninstalls the app, on reinstalls it via
+  winget; Microsoft 365 Copilot is left alone), and the classic
+  Windows 11 context menu (full right-click menu, no Shift needed). Reset to defaults
   covers every toggle on the page.
 - Log with Copy Log, Check for updates, Reinstall / patch, and About.
 
