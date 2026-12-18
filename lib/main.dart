@@ -34,17 +34,22 @@ import 'rust_bridge.dart';
 const String appVersion = '1.2.2';
 const Color teal = Color(0xFF00808C);
 
-// Fit-to-window scaling: everything in the section stays visible
-// at any window size, no scrolling. Scale is the smaller of the
-// width fit (1040px design width) and the height fit (the
-// section's design height), so shrinking the window scales the
-// whole UI down proportionally and maximizing scales it up.
-// Floor 45% keeps it usable in a tiny window; ceiling 160% stops
-// ballooning on a huge monitor. Cards stretch full width and keep
-// their natural height stacked at the top; extra height stays
-// empty below them instead of spreading cards apart.
-double uiScaleForSize(double width, double height, double designHeight) {
-  final wScale = width / 1040;
+// Fit-to-window scaling: everything stays visible at any window
+// size, no scrolling. One uniform scale for every tab, from the
+// window size alone: the smaller of the width fit (1040px design
+// width) and the height fit (1000px, the tallest section —
+// Windows Annoyances; the sidebar is ~850). Shorter sections
+// simply leave empty space below their cards instead of scaling
+// up, so switching tabs never changes the UI size. Shrinking the
+// window scales everything down proportionally, maximizing
+// scales it up. Floor 45% keeps it usable in a tiny window;
+// ceiling 160% stops ballooning on a huge monitor. Cards stretch
+// full width and keep their natural height stacked at the top.
+const double designWidth = 1040;
+const double designHeight = 1000;
+
+double uiScaleForSize(double width, double height) {
+  final wScale = width / designWidth;
   final hScale = height / designHeight;
   return (wScale < hScale ? wScale : hScale).clamp(0.45, 1.6);
 }
@@ -1786,34 +1791,13 @@ class _ClosetHomeState extends State<ClosetHome> {
     ]);
   }
 
-  // Natural content height per section at 100%. The sidebar is
-  // the tall part (~850 with all its buttons); short sections
-  // use that so the sidebar stays fully visible too. Cards keep
-  // their natural height stacked at the top: no spacers spread
-  // them out to fill extra height. Expanding a Details section
-  // can still scroll, by design.
-  double get _designHeight {
-    switch (_nav) {
-      case Nav.overview:
-        return 860;
-      case Nav.drives:
-        return 860;
-      case Nav.printers:
-        return 860;
-      case Nav.backup:
-        return 860;
-      case Nav.repairs:
-        return 920;
-      case Nav.annoyances:
-        return 1000;
-      case Nav.log:
-        return 860;
-    }
-  }
-
+  // Uniform scale on every tab (see uiScaleForSize): based on
+  // the tallest section, so the sidebar and every section stay
+  // fully visible and switching tabs never rescales the UI.
+  // Expanding a Details section can still scroll, by design.
   double _currentScale(BuildContext context) {
     final size = MediaQuery.of(context).size;
-    return uiScaleForSize(size.width, size.height, _designHeight);
+    return uiScaleForSize(size.width, size.height);
   }
 
   Widget _body() {
@@ -1846,27 +1830,28 @@ class _ClosetHomeState extends State<ClosetHome> {
       // SizedBox below is exactly the window size divided by the
       // scale, and every card stretches to fill the width.
       body: LayoutBuilder(builder: (context, constraints) {
-        final scale = uiScaleForSize(
-            constraints.maxWidth, constraints.maxHeight, _designHeight);
+        final scale =
+            uiScaleForSize(constraints.maxWidth, constraints.maxHeight);
         final logicalWidth = constraints.maxWidth / scale;
         final logicalHeight = constraints.maxHeight / scale;
-        return Align(
+        // FittedBox, not Transform.scale + OverflowBox: that pair
+        // painted fine but broke hit-testing when scale < 1. The
+        // OverflowBox's own size stayed clamped to the window, so
+        // taps inverse-mapped to logical coordinates past the
+        // window's width/height (the lower/right part of the UI,
+        // e.g. the Audit button) were rejected before reaching
+        // any control. FittedBox scales the logical canvas to the
+        // window and inverse-transforms hit tests over the whole
+        // window, so every button stays clickable at any scale.
+        // The logical canvas has the window's aspect ratio, so
+        // BoxFit.fill is a uniform scale, never a stretch.
+        return FittedBox(
+          fit: BoxFit.fill,
           alignment: Alignment.topLeft,
-          child: Transform.scale(
-            scale: scale,
-            alignment: Alignment.topLeft,
-            // OverflowBox: when scale < 1 the logical canvas is
-            // bigger than the window, and plain constraints would
-            // clamp it back to window size (the shrink-wrap bug).
-            child: OverflowBox(
-              alignment: Alignment.topLeft,
-              minWidth: 0,
-              maxWidth: double.infinity,
-              minHeight: 0,
-              maxHeight: double.infinity,
-              child: SizedBox(
-              width: constraints.maxWidth / scale,
-              height: constraints.maxHeight / scale,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(
+              width: logicalWidth,
+              height: logicalHeight,
               child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -2055,8 +2040,6 @@ class _ClosetHomeState extends State<ClosetHome> {
           ),
         ],
               ),
-              ),
-            ),
           ),
         );
       }),

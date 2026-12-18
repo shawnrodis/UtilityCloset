@@ -49,7 +49,10 @@ Patched 2026-12-18: the UI scales to fit the window, both
 width and height, so everything in a section stays visible at
 any size with no scrolling. Cards stretch to fill the width and
 keep their natural height stacked at the top; shrinking scales
-everything down proportionally, maximizing scales it up.
+everything down proportionally, maximizing scales it up. The
+scale is the same on every tab, and a follow-up patch fixed
+buttons in the lower part of the window (like Audit) not
+responding to clicks when the window was scaled down.
 
 ## What's new in v1.2.1
 
