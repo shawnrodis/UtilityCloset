@@ -37,14 +37,14 @@ const Color teal = Color(0xFF00808C);
 // Fit-to-window scaling: everything stays visible at any window
 // size, no scrolling. One uniform scale for every tab, from the
 // window size alone: the smaller of the width fit (1040px design
-// width) and the height fit (820px — the sidebar; sections are
+// width) and the height fit (900px — the sidebar; sections are
 // laid out in two columns where wide so none is taller). The
-// logical canvas is therefore always at least 1040x820, which is
+// logical canvas is therefore always at least 1040x900, which is
 // what the two-column layouts are designed against. Shrinking
 // the window scales everything down proportionally, maximizing
 // scales it up (ceiling 220%). Switching tabs never rescales.
 const double designWidth = 1040;
-const double designHeight = 820;
+const double designHeight = 900;
 
 double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
@@ -1447,10 +1447,9 @@ class _ClosetHomeState extends State<ClosetHome> {
           const SizedBox(height: 12),
           _card('Backup & Restore', [
             Text('Backups live in $_backupPath'),
-            Row(children: [
+            Wrap(spacing: 8, runSpacing: 8, children: [
               ElevatedButton(
                   onPressed: _exportBackup, child: const Text('Export Backup')),
-              const SizedBox(width: 8),
               ElevatedButton(
                   onPressed: () => setState(() => _nav = Nav.backup),
                   child: const Text('Open Backup')),
@@ -1459,10 +1458,9 @@ class _ClosetHomeState extends State<ClosetHome> {
         ], [
           _card('Printers', [
             Text('${_printers.length} printer(s) installed (loaded on launch; Refresh List re-scans).'),
-            Row(children: [
+            Wrap(spacing: 8, runSpacing: 8, children: [
               ElevatedButton(
                   onPressed: _refreshPrinters, child: const Text('Refresh List')),
-              const SizedBox(width: 8),
               ElevatedButton(
                   onPressed: () => setState(() => _nav = Nav.printers),
                   child: const Text('Open Printers')),
@@ -1631,19 +1629,16 @@ class _ClosetHomeState extends State<ClosetHome> {
   Widget _pageBackup() {
     return _twoCol([
       _card('Backup & Restore', [
-        Row(children: [
+        Wrap(spacing: 8, runSpacing: 8, children: [
           ElevatedButton(
               onPressed: _exportBackup, child: const Text('Export Backup')),
-          const SizedBox(width: 8),
           ElevatedButton(
               onPressed: _importBackup, child: const Text('Import Backup')),
-          const SizedBox(width: 8),
           ElevatedButton(
               onPressed: () async {
                 await RustBridge.openBackupFolder();
               },
               child: const Text('Open Backup Folder')),
-          const SizedBox(width: 8),
           ElevatedButton(
               onPressed: () async {
                 final yes = await _confirmDialog(
@@ -1661,11 +1656,10 @@ class _ClosetHomeState extends State<ClosetHome> {
       ]),
     ], [
       _card('Monitor Layout', [
-        Row(children: [
+        Wrap(spacing: 8, runSpacing: 8, children: [
           ElevatedButton(
               onPressed: _detectMonitors,
               child: const Text('Detect Monitors')),
-          const SizedBox(width: 8),
           ElevatedButton(
               onPressed: _applyMonitorLayout,
               child: const Text('Apply Monitor Layout')),
@@ -1722,19 +1716,17 @@ class _ClosetHomeState extends State<ClosetHome> {
       ]),
     ], [
       _card('DISM — Windows Image Repair', [
-        Row(children: [
+        Wrap(spacing: 8, runSpacing: 8, children: [
           ElevatedButton(
               onPressed: () => _runDism(
                   ['/Online', '/Cleanup-Image', '/CheckHealth'],
                   '/Online /Cleanup-Image /CheckHealth'),
               child: const Text('Check Health')),
-          const SizedBox(width: 8),
           ElevatedButton(
               onPressed: () => _runDism(
                   ['/Online', '/Cleanup-Image', '/ScanHealth'],
                   '/Online /Cleanup-Image /ScanHealth'),
               child: const Text('Scan Health')),
-          const SizedBox(width: 8),
           ElevatedButton(
               onPressed: () => _runDism(
                   ['/Online', '/Cleanup-Image', '/RestoreHealth'],
@@ -1763,6 +1755,8 @@ class _ClosetHomeState extends State<ClosetHome> {
           },
           controlAffinity: ListTileControlAffinity.leading,
           contentPadding: EdgeInsets.zero,
+          dense: true,
+          visualDensity: VisualDensity.compact,
         ),
         Text(brief),
         ExpansionTile(
