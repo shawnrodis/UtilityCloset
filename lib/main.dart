@@ -1808,11 +1808,10 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Note: Microsoft can reintroduce new prompts in major updates, so this suppresses the current screen rather than guaranteeing it never returns in any future form.',
         _toggleWelcome,
       ),
-      Row(children: [
+      Wrap(spacing: 8, runSpacing: 8, children: [
         ElevatedButton(
             onPressed: () => _audit(),
             child: const Text('Audit — still in effect?')),
-        const SizedBox(width: 8),
         ElevatedButton(
             onPressed: _resetDefaults, child: const Text('Reset to defaults')),
       ]),
@@ -2131,7 +2130,6 @@ class _ClosetHomeState extends State<ClosetHome> {
                         ]),
                       ),
                     ),
-                  const SizedBox(height: 4),
                   if (_busy || _updateDownloading) ...[
                     LinearProgressIndicator(
                         value: _updateDownloading ? _updateProgress : _progressValue),
@@ -2143,11 +2141,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                       ),
                   ],
                   _body(),
-                  if (!_started)
-                    const Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Text('Loading…'),
-                    ),
+                  if (!_started) const Text('Loading…'),
                   ],
                     ),
                   ),
