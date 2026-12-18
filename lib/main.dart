@@ -1181,8 +1181,15 @@ class _ClosetHomeState extends State<ClosetHome> {
       ]),
       const SizedBox(height: 8),
       if (_printers.isNotEmpty) ...[
+        // Fill the rest of the window height (minus the rows and
+        // buttons above/below) so the list runs to the bottom of
+        // the app; the action buttons sit below it in normal flow,
+        // never overlapping list items.
         SizedBox(
-          height: 120,
+          height: (MediaQuery.of(context).size.height -
+                  330 -
+                  _printerRows.length * 62)
+              .clamp(180.0, 4000.0),
           child: ListView.builder(
             itemCount: _printers.length,
             itemBuilder: (ctx, i) => ListTile(
@@ -1192,6 +1199,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             ),
           ),
         ),
+        const SizedBox(height: 8),
         Row(children: [
           ElevatedButton(
               onPressed: _setDefaultPrinter,
@@ -1330,8 +1338,8 @@ class _ClosetHomeState extends State<ClosetHome> {
     ]);
   }
 
-  Widget _toggleRow(String label, bool value, String desc,
-      String? warning, Future<void> Function(bool) onChanged) {
+  Widget _toggleRow(String label, bool value, String brief,
+      String details, String? warning, Future<void> Function(bool) onChanged) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1344,18 +1352,31 @@ class _ClosetHomeState extends State<ClosetHome> {
           controlAffinity: ListTileControlAffinity.leading,
           contentPadding: EdgeInsets.zero,
         ),
-        Text(desc),
-        if (warning != null) Text(warning),
+        Text(brief),
+        ExpansionTile(
+          title: const Text('Details', style: TextStyle(fontSize: 13)),
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: const EdgeInsets.only(bottom: 8),
+          dense: true,
+          expandedCrossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(details),
+            if (warning != null) ...[
+              const SizedBox(height: 4),
+              Text(warning),
+            ],
+          ],
+        ),
         const SizedBox(height: 6),
       ],
     );
   }
-
   Widget _pageAnnoyances() {
     return _card('Windows Annoyances', [
       _toggleRow(
         'Force shutdown / restart (no warning)',
         _forcedShutdown,
+        'Windows ends blocking apps itself at shutdown/restart instead of stopping at the warning.',
         "Changes what Windows' own Shut down / Restart buttons do: with this on, Windows ends blocking apps itself instead of stopping at the warning. Applies immediately — no reboot needed — and takes effect the next time Windows is told to shut down or restart.",
         'Warning: with this on, unsaved work in open apps can be lost, because Windows will no longer stop and ask.',
         _toggleForced,
@@ -1363,6 +1384,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       _toggleRow(
         'Instantly close frozen apps (no waiting)',
         _instantClose,
+        'Frozen apps are ended after about 1 second instead of several.',
         'With this on, Windows treats an app as frozen and ends it after about 1 second, instead of waiting several seconds (and, at shutdown, up to 20 seconds) before acting. Applies immediately — no reboot needed.',
         "Warning: with this on, an app that is merely slow (not truly frozen) can be ended sooner, and unsaved work in it can be lost. This shares Windows' hung-app settings with Force shutdown above, so turning it on also turns Force shutdown on, and turning Force shutdown off turns this off.",
         _toggleInstant,
@@ -1370,6 +1392,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       _toggleRow(
         'Windows welcome experience after updates',
         _welcome,
+        'The post-update "finish setting up" screen. Off suppresses it.',
         'This is the white post-update setup screen ("Let\'s finish setting up your device" / "Get even more out of Windows") with OneDrive backup, Microsoft 365, and similar prompts. Turning it off suppresses that screen.',
         'Note: Microsoft can reintroduce new prompts in major updates, so this suppresses the current screen rather than guaranteeing it never returns in any future form.',
         _toggleWelcome,
@@ -1377,6 +1400,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       _toggleRow(
         'Always show all taskbar tray icons',
         _trayAll,
+        'Every tray icon stays visible, none hidden in the overflow menu. Restarts Explorer.',
         'Stops Windows hiding system-tray icons in the overflow menu behind the up-arrow, so every notification-area icon stays visible on the taskbar. Applying this restarts Explorer — the taskbar will briefly disappear and come back.',
         'Caveat: on Windows 11 some apps\' per-app overflow settings can still override this, so it is the closest thing to a global switch, not a guaranteed override for every app.',
         _toggleTray,
@@ -1384,6 +1408,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       _toggleRow(
         'Microsoft Copilot in Windows',
         _copilot,
+        'Off uninstalls the Copilot app and sets the policy; on reinstalls it. Restarts Explorer.',
         'Turning it off uninstalls the Microsoft Copilot app in whatever form it is installed — Store app, winget by name, or its Programs and Features uninstaller — and sets the TurnOffWindowsCopilot policy; turning it back on clears the policy and reinstalls the app via winget (needs internet, can take a few minutes). Applying this restarts Explorer — the taskbar will briefly disappear and come back.',
         'Caveat: this covers the Microsoft Copilot app only, not Microsoft 365 Copilot (a different app, left alone). A major Windows update can occasionally reset policy keys or re-provision the app, so the toggle may need a re-click after one of those. Turning it off also removes the pinned Copilot icon from the taskbar (best-effort, via the pinned-shortcut folder); turning it back on reinstalls the app, clears the policy, and makes a best-effort attempt to restore the taskbar pin (Windows has no supported pin API, so if the icon does not come back, pin it from Start).',
         _toggleCopilot,
@@ -1391,14 +1416,24 @@ class _ClosetHomeState extends State<ClosetHome> {
       _toggleRow(
         'Classic context menu (full right-click menu)',
         _classicMenu,
+        'Right-click shows the full menu directly, no Shift or "Show more options" needed.',
         'Windows 11 hides the real right-click menu behind "Show more options" unless you Shift+right-click. With this on, right-click shows the full classic menu directly. Turning it off brings the Windows 11 menu back. Either way you will be asked whether to restart Explorer so it takes effect.',
         'Note: this is per-user and fully reversible. A major Windows update could reset it, in which case just flip the toggle again.',
         _toggleClassicMenu,
       ),
       ElevatedButton(
           onPressed: _resetDefaults, child: const Text('Reset to defaults')),
-      const Text(
+      const ExpansionTile(
+        title: Text('About Reset to defaults', style: TextStyle(fontSize: 13)),
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: EdgeInsets.only(bottom: 8),
+        dense: true,
+        expandedCrossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
           '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back). This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
+        ],
+      ),
     ]);
   }
 
