@@ -169,10 +169,14 @@ void main() {
     final boxes = find.byType(Checkbox);
     expect(boxes, findsNWidgets(8));
     final first = tester.getRect(boxes.at(0));
-    final fifth = tester.getRect(boxes.at(4));
+    final tray = tester.getRect(boxes.at(3));
+    final startSub = tester.getRect(boxes.at(4));
     // Second column starts to the right, near the top again.
-    expect(fifth.left, greaterThan(first.left + 300));
-    expect(fifth.top, lessThan(first.top + 120));
+    expect(tray.left, greaterThan(first.left + 300));
+    expect(tray.top, lessThan(first.top + 120));
+    // Start-with-Windows is an indented sub-check under tray icons.
+    expect(startSub.left, greaterThan(tray.left + 20));
+    expect(startSub.top, greaterThan(tray.top));
     final audit = tester.getCenter(find.text('Audit — still in effect?'));
     expect(audit.dy, lessThan(1440 * 0.9));
   });

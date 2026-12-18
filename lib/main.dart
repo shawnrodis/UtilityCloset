@@ -1750,8 +1750,9 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Widget _toggleRow(String label, bool value, String brief,
-      String details, String? warning, Future<void> Function(bool) onChanged) {
-    return Column(
+      String details, String? warning, Future<void> Function(bool) onChanged,
+      {bool sub = false}) {
+    final row = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         CheckboxListTile(
@@ -1781,6 +1782,10 @@ class _ClosetHomeState extends State<ClosetHome> {
         const SizedBox(height: 6),
       ],
     );
+    // Sub-checks sit indented under their parent toggle.
+    return sub
+        ? Padding(padding: const EdgeInsets.only(left: 36), child: row)
+        : row;
   }
   Widget _pageAnnoyances() {
     return _card('Windows Annoyances', [
@@ -1809,6 +1814,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Note: Microsoft can reintroduce new prompts in major updates, so this suppresses the current screen rather than guaranteeing it never returns in any future form.',
         _toggleWelcome,
       ),
+      ], [
       _toggleRow(
         'Always show all taskbar tray icons',
         _trayAll,
@@ -1817,7 +1823,24 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; while Utility Closet is resident (tray icon present) the watcher re-promotes new icons every minute. Turning it off clears promotion for all apps.',
         _toggleTray,
       ),
-      ], [
+      _toggleRow(
+        'Start with Windows (minimized to tray)',
+        _startWithWindows,
+        'Boots with Windows, hidden in the tray. Click the tray icon to open.',
+        'Adds a per-user Run entry that launches Utility Closet with --tray at sign-in, so it starts minimized to the system tray instead of opening a window. Right-click the tray icon for Open / Quit. Turning this off removes the Run entry. Note: the app runs as Administrator, so Windows may show a UAC prompt at sign-in.',
+        null,
+        _toggleStartWithWindows,
+        sub: true,
+      ),
+      _toggleRow(
+        'Close minimizes to tray',
+        _closeToTray,
+        'X hides the window instead of quitting. Quit from the tray icon.',
+        'With this on, clicking X minimizes Utility Closet to the system tray and it keeps running in the background (including the tray-icon watcher). Right-click the tray icon and choose Open to bring it back, or Quit to exit fully. With this off, X quits normally.',
+        null,
+        _toggleCloseToTray,
+        sub: true,
+      ),
       _toggleRow(
         'Microsoft Copilot in Windows',
         _copilot,
@@ -1833,22 +1856,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Windows 11 hides the real right-click menu behind "Show more options" unless you Shift+right-click. With this on, right-click shows the full classic menu directly. Turning it off brings the Windows 11 menu back. Either way you will be asked whether to restart Explorer so it takes effect.',
         'Note: this is per-user and fully reversible. A major Windows update could reset it, in which case just flip the toggle again.',
         _toggleClassicMenu,
-      ),
-      _toggleRow(
-        'Start with Windows (minimized to tray)',
-        _startWithWindows,
-        'Boots with Windows, hidden in the tray. Click the tray icon to open.',
-        'Adds a per-user Run entry that launches Utility Closet with --tray at sign-in, so it starts minimized to the system tray instead of opening a window. Right-click the tray icon for Open / Quit. Turning this off removes the Run entry. Note: the app runs as Administrator, so Windows may show a UAC prompt at sign-in.',
-        null,
-        _toggleStartWithWindows,
-      ),
-      _toggleRow(
-        'Close minimizes to tray',
-        _closeToTray,
-        'X hides the window instead of quitting. Quit from the tray icon.',
-        'With this on, clicking X minimizes Utility Closet to the system tray and it keeps running in the background (including the tray-icon watcher). Right-click the tray icon and choose Open to bring it back, or Quit to exit fully. With this off, X quits normally.',
-        null,
-        _toggleCloseToTray,
       ),
       ]),
       Row(children: [
