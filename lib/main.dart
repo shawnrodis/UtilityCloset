@@ -40,9 +40,9 @@ const Color teal = Color(0xFF00808C);
 // section's design height), so shrinking the window scales the
 // whole UI down proportionally and maximizing scales it up.
 // Floor 45% keeps it usable in a tiny window; ceiling 160% stops
-// ballooning on a huge monitor. The layout is fluid (cards stretch
-// full width, spacers/cards fill the height), so the capped scale
-// never leaves dead space right or bottom.
+// ballooning on a huge monitor. Cards stretch full width and keep
+// their natural height stacked at the top; extra height stays
+// empty below them instead of spreading cards apart.
 double uiScaleForSize(double width, double height, double designHeight) {
   final wScale = width / 1040;
   final hScale = height / designHeight;
@@ -1349,7 +1349,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               onPressed: () => setState(() => _nav = Nav.drives),
               child: const Text('Open Network Drives & Locations')),
         ]),
-        const Expanded(child: SizedBox(height: 12)),
+        const SizedBox(height: 12),
         _card('Printers', [
           Text('${_printers.length} printer(s) installed (loaded on launch; Refresh List re-scans).'),
           Row(children: [
@@ -1361,7 +1361,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                 child: const Text('Open Printers')),
           ]),
         ]),
-        const Expanded(child: SizedBox(height: 12)),
+        const SizedBox(height: 12),
         _card('Backup & Restore', [
           Text('Backups live in $_backupPath'),
           Row(children: [
@@ -1373,7 +1373,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                 child: const Text('Open Backup')),
           ]),
         ]),
-        const Expanded(child: SizedBox(height: 12)),
+        const SizedBox(height: 12),
         _card('Windows Annoyances', [
           Text(
               'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'}'),
@@ -1786,26 +1786,28 @@ class _ClosetHomeState extends State<ClosetHome> {
     ]);
   }
 
-  // Natural content height per section at 100%, sidebar included
-  // (the sidebar needs ~960). Fit-to-window scaling uses this so
-  // the whole section is visible without scrolling; expanding a
-  // Details section can still scroll, by design.
+  // Natural content height per section at 100%. The sidebar is
+  // the tall part (~850 with all its buttons); short sections
+  // use that so the sidebar stays fully visible too. Cards keep
+  // their natural height stacked at the top: no spacers spread
+  // them out to fill extra height. Expanding a Details section
+  // can still scroll, by design.
   double get _designHeight {
     switch (_nav) {
       case Nav.overview:
-        return 960;
+        return 860;
       case Nav.drives:
-        return 960;
+        return 860;
       case Nav.printers:
-        return 960;
+        return 860;
       case Nav.backup:
-        return 960;
+        return 860;
       case Nav.repairs:
-        return 1020;
+        return 920;
       case Nav.annoyances:
-        return 1120;
+        return 1000;
       case Nav.log:
-        return 960;
+        return 860;
     }
   }
 
@@ -1842,8 +1844,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       // Fit-to-window scale (see uiScaleForSize): both width and
       // height fit, so everything stays visible at any size. The
       // SizedBox below is exactly the window size divided by the
-      // scale, and every card stretches to fill it: no dead space
-      // right or bottom, maximized or shrunk.
+      // scale, and every card stretches to fill the width.
       body: LayoutBuilder(builder: (context, constraints) {
         final scale = uiScaleForSize(
             constraints.maxWidth, constraints.maxHeight, _designHeight);
@@ -1948,7 +1949,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                           onPressed: _openReleasesPage,
                           child: const Text('Open releases page')),
                     ),
-                  const Spacer(),
+                  const SizedBox(height: 12),
                   const Divider(),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -2039,7 +2040,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                             style: const TextStyle(fontSize: 12)),
                       ),
                   ],
-                  Expanded(child: _body()),
+                  _body(),
                   if (!_started)
                     const Padding(
                       padding: EdgeInsets.all(12),

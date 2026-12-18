@@ -47,9 +47,9 @@ or failure.
 
 Patched 2026-12-18: the UI scales to fit the window, both
 width and height, so everything in a section stays visible at
-any size with no scrolling. Cards stretch to fill the window;
-shrinking scales everything down proportionally, maximizing
-scales it up.
+any size with no scrolling. Cards stretch to fill the width and
+keep their natural height stacked at the top; shrinking scales
+everything down proportionally, maximizing scales it up.
 
 ## What's new in v1.2.1
 
