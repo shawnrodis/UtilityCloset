@@ -184,6 +184,9 @@ class RustBridge {
   static Future<Map<String, dynamic>> verifyCopilot(bool on) =>
       _iso('uc_verify_copilot', jsonEncode({'on': on}));
 
+  static Future<Map<String, dynamic>> launchCopilot() =>
+      _isoNoArg('uc_launch_copilot');
+
   static Future<Map<String, dynamic>> resetDefaults() =>
       _isoNoArg('uc_reset_defaults');
 

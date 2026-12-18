@@ -1822,6 +1822,30 @@ fn unpin_copilot_from_taskbar() -> bool {
 }
 
 
+/// Launch Copilot once after a reinstall. Field observation:
+/// the taskbar icon often does not appear until the app has run
+/// once, so restore launches it, waits a few seconds, and
+/// reports whether its process is actually running.
+fn launch_copilot() -> bool {
+    let spawned = new_cmd("explorer")
+        .arg(r"shell:AppsFolder\Microsoft.Copilot_8wekyb3d8bbwe!App")
+        .spawn()
+        .is_ok();
+    if !spawned {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    match new_cmd("tasklist")
+        .args(["/FI", "IMAGENAME eq Copilot.exe", "/NH"])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .to_lowercase()
+            .contains("copilot.exe"),
+        Err(_) => false,
+    }
+}
+
 /// Is a Copilot shortcut sitting in the pinned-taskbar folder?
 fn copilot_pin_present() -> bool {
     let appdata = match std::env::var("APPDATA") {
@@ -2690,6 +2714,11 @@ pub extern "C" fn uc_repin_copilot_to_taskbar(_input: *const c_char) -> *mut c_c
 pub extern "C" fn uc_verify_copilot(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(verify_copilot_json(on))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_launch_copilot(_input: *const c_char) -> *mut c_char {
+    json_ptr(serde_json::json!({ "launched": launch_copilot() }))
 }
 
 #[no_mangle]

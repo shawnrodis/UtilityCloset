@@ -130,6 +130,8 @@ class _ClosetHomeState extends State<ClosetHome> {
   String _updateFallbackInstaller = '';
   String _updateFallbackPage = '';
   bool _busy = false;
+  String? _progressLabel;
+  double? _progressValue;
   bool _started = false;
   final _shotKey = GlobalKey();
   final _contentScroll = ScrollController();
@@ -599,11 +601,26 @@ class _ClosetHomeState extends State<ClosetHome> {
     } catch (e) {
       _logLine('Failed: $e');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progressLabel = null;
+          _progressValue = null;
+        });
+      }
     }
   }
 
   // --- Drives ---
+  void _setProgress(String label, double value) {
+    if (mounted) {
+      setState(() {
+        _progressLabel = label;
+        _progressValue = value;
+      });
+    }
+  }
+
   Future<void> _mapDrives() => _runBusy(() async {
         final r = await RustBridge.mapDrives(_drives);
         _logLines(r['log']);
@@ -851,6 +868,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _logLines(r['log']);
         if (r['ok'] == true) {
           setState(() => _trayAll = on);
+          _setProgress('Copilot: restarting Explorer…', 0.75);
           _logLine('Restarting Explorer so the taskbar picks this up (the taskbar will briefly disappear and come back).');
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
@@ -860,6 +878,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       });
 
   Future<void> _toggleCopilot(bool on) => _runBusy(() async {
+        _setProgress('Copilot: applying policy…', 0.1);
         final r = await RustBridge.applyCopilot(on);
         // Rust log here is only "policy cleared/set" — the egui UI
         // logged the longer reinstall/uninstall lines below instead.
@@ -869,6 +888,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           final notes = <String>[];
           if (on) {
             _logLine('Microsoft Copilot ON: policy cleared — reinstalling the Copilot app (winget, needs internet; this can take a few minutes and the app may pause).');
+            _setProgress('Copilot: reinstalling the app (winget)…', 0.35);
             final m = await RustBridge.installCopilot();
             _logLines(m['log']);
             if ((m['message'] ?? '').toString().isNotEmpty) {
@@ -881,6 +901,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                   'Tried winget install for: Microsoft.Copilot_8wekyb3d8bbwe, Microsoft.Copilot, and by name "Copilot" (silent, agreements accepted), then checked whether the app is present. It was not confirmed present.\n\n'
                   'Check: internet connection, winget works (run "winget --version"), and no policy blocks the Microsoft Store. You can also install "Microsoft Copilot" from the Microsoft Store manually, then flip this toggle off and on again.');
             }
+            _setProgress('Copilot: restoring taskbar pin…', 0.6);
             final pin = await RustBridge.repinCopilot();
             if (pin['result'] == 'already') {
               _logLine('Copilot taskbar pin was already there.');
@@ -894,6 +915,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             }
           } else {
             _logLine("Microsoft Copilot OFF: policy set — uninstalling the Copilot app (the old policy/button alone does not remove the standalone app's taskbar icon).");
+            _setProgress('Copilot: uninstalling the app…', 0.35);
             final m = await RustBridge.uninstallCopilot();
             _logLines(m['log']);
             if ((m['message'] ?? '').toString().isNotEmpty) {
@@ -906,6 +928,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                   'Tried: winget uninstall (Microsoft.Copilot_8wekyb3d8bbwe, Microsoft.Copilot, by name), the Programs and Features uninstaller for the exact "Copilot" entry, and AppxPackage removal, checking presence after each.\n\n'
                   'If an uninstall dialog appeared, answer Yes. Otherwise uninstall Copilot in Programs and Features (select Copilot > Uninstall), which shows the same dialog.');
             }
+            _setProgress('Copilot: removing taskbar pin…', 0.6);
             final u = await RustBridge.unpinCopilot();
             if (u['removed'] == true) {
               _logLine('Copilot taskbar pin removed — the pinned Copilot app icon will be gone once Explorer restarts.');
@@ -916,7 +939,20 @@ class _ClosetHomeState extends State<ClosetHome> {
           _logLine('Restarting Explorer so the taskbar picks this up (the taskbar will briefly disappear and come back).');
           final e = await RustBridge.restartExplorer();
           _logLines(e['log']);
+          if (on) {
+            // Launch once: the taskbar icon often only appears
+            // after Copilot has run a first time.
+            _setProgress('Copilot: launching once so the icon appears…', 0.85);
+            final l = await RustBridge.launchCopilot();
+            if (l['launched'] == true) {
+              _logLine('Copilot launched once so its taskbar icon appears.');
+            } else {
+              _logLine('Copilot launch did not confirm — if the taskbar icon is missing, open Copilot from Start once.');
+              notes.add('Copilot was not confirmed running after launch. If the taskbar icon is missing, open Copilot from Start once and it should appear.');
+            }
+          }
           // Check the work before claiming done.
+          _setProgress('Copilot: verifying…', 0.95);
           final v = await RustBridge.verifyCopilot(on);
           final checks = (v['checks'] as List? ?? const [])
               .map((c) => Map<String, dynamic>.from(c as Map))
@@ -1681,7 +1717,15 @@ class _ClosetHomeState extends State<ClosetHome> {
                       ),
                     ),
                   const SizedBox(height: 4),
-                  if (_busy) const LinearProgressIndicator(),
+                  if (_busy) ...[
+                    LinearProgressIndicator(value: _progressValue),
+                    if (_progressLabel != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(_progressLabel!,
+                            style: const TextStyle(fontSize: 12)),
+                      ),
+                  ],
                   _body(),
                   if (!_started)
                     const Padding(

@@ -43,7 +43,10 @@ to restore its taskbar pin.
 Patched 2026-12-18: the Copilot toggle now checks its work when it
 finishes (policy, app, taskbar pin) and shows a completion prompt
 listing each check. A failed check shows what went wrong and writes
-the details to the Log.
+the details to the Log. Turning it back on also launches Copilot
+once after reinstalling, since the taskbar icon often only appears
+after a first run, and a labeled progress bar shows each step while
+the toggle works.
 
 ## What's new in v1.2.0
 
