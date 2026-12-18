@@ -37,14 +37,14 @@ const Color teal = Color(0xFF00808C);
 // Fit-to-window scaling: everything stays visible at any window
 // size, no scrolling. One uniform scale for every tab, from the
 // window size alone: the smaller of the width fit (1040px design
-// width) and the height fit (860px — the sidebar; sections are
+// width) and the height fit (885px — the sidebar; sections are
 // laid out in two columns where wide so none is taller). The
-// logical canvas is therefore always at least 1040x860, which is
+// logical canvas is therefore always at least 1040x885, which is
 // what the two-column layouts are designed against. Shrinking
 // the window scales everything down proportionally, maximizing
 // scales it up (ceiling 220%). Switching tabs never rescales.
 const double designWidth = 1040;
-const double designHeight = 860;
+const double designHeight = 885;
 
 double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
