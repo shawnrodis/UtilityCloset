@@ -2108,8 +2108,21 @@ fn check(name: &str, ok: bool, detail: String) -> AuditCheck {
 /// Pure audit verdict for one toggle from its detailed checks.
 fn audit_item(id: &str, name: &str, intended: bool, actual: bool, checks: Vec<AuditCheck>) -> serde_json::Value {
     let ok = checks.iter().all(|(_, c, _)| *c);
+    // Aggression level: the first check is each toggle's primary
+    // switch. If that still matches but a secondary check fails,
+    // the setting was applied by an older, weaker version (tray
+    // global switch without per-app promotion, Copilot policy
+    // without uninstalling the app, and so on) rather than reset.
+    let primary_ok = checks.first().map(|(_, c, _)| *c).unwrap_or(false);
+    let status = if ok {
+        "pass"
+    } else if primary_ok && intended == actual {
+        "weaker"
+    } else {
+        "drift"
+    };
     serde_json::json!({
-        "id": id, "name": name, "intended": intended, "actual": actual, "ok": ok,
+        "id": id, "name": name, "intended": intended, "actual": actual, "ok": ok, "status": status,
         "checks": checks.iter().map(|(n, c, d)| serde_json::json!({"name": n, "ok": c, "detail": d})).collect::<Vec<_>>(),
     })
 }
@@ -3127,6 +3140,12 @@ mod tests {
         assert_eq!(pass["ok"], true);
         let drift = audit_item("x", "X", true, false, vec![check("a", false, "reset".into())]);
         assert_eq!(drift["ok"], false);
+        assert_eq!(drift["status"], "drift");
+        // Primary switch holds, secondary missing: older/weaker apply.
+        let weaker = audit_item("x", "X", true, true,
+            vec![check("primary", true, "on".into()), check("secondary", false, "missing".into())]);
+        assert_eq!(weaker["status"], "weaker");
+        assert_eq!(pass["status"], "pass");
         assert_eq!(drift["intended"], true);
     }
 

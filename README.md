@@ -37,7 +37,10 @@ desktop shortcuts and an uninstaller.
 Audit button under Windows Annoyances: checks every checked toggle
 against the actual registry and system values, since a Windows
 update can quietly reset them. It reports pass or drift per toggle
-and offers to reapply anything that drifted. Long operations
+and offers to reapply anything that drifted. It also flags
+settings an older version applied more weakly (tray global switch
+without per-app promotion, Copilot policy without uninstalling
+the app) as weaker than current, and reapplying upgrades them. Long operations
 everywhere (drives, printers, repairs, resets, updates, toggles)
 now show a labeled progress bar and a completion popup, success
 or failure.

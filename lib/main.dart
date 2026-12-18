@@ -1199,8 +1199,15 @@ class _ClosetHomeState extends State<ClosetHome> {
     final lines = <String>[];
     for (final i in items) {
       final ok = i['ok'] == true;
-      lines.add('${ok ? '✓' : '✗ DRIFT'} ${i['name']} — intended ${i['intended'] == true ? 'on' : 'off'}');
-      _logLine('Audit ${ok ? '✓' : '✗ DRIFT'} ${i['name']} (intended ${i['intended'] == true ? 'on' : 'off'})');
+      final status = (i['status'] ?? (ok ? 'pass' : 'drift')).toString();
+      final tag = status == 'pass'
+          ? '✓'
+          : status == 'weaker'
+              ? '⚠ WEAKER'
+              : '✗ DRIFT';
+      lines.add('$tag ${i['name']} — intended ${i['intended'] == true ? 'on' : 'off'}'
+          '${status == 'weaker' ? ' (applied, but weaker than the current version applies it)' : ''}');
+      _logLine('Audit $tag ${i['name']} (intended ${i['intended'] == true ? 'on' : 'off'})');
       for (final c in (i['checks'] as List? ?? const [])) {
         final cm = Map<String, dynamic>.from(c as Map);
         lines.add('    ${cm['ok'] == true ? '✓' : '✗'} ${cm['name']}: ${cm['detail']}');
@@ -1214,21 +1221,25 @@ class _ClosetHomeState extends State<ClosetHome> {
           'Everything checked is still in effect:\n\n${lines.join('\n')}');
       return;
     }
-    _logLine('ERROR: Audit found drift in: ${drifted.join(', ')}');
+    _logLine('ERROR: Audit found drift/weaker settings in: ${drifted.join(', ')}');
     final reapply = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(afterReapply ? 'Audit — still drifted' : 'Audit — drift found'),
+        title: Text(afterReapply ? 'Audit — still not full strength' : 'Audit — drift / weaker settings found'),
         content: SingleChildScrollView(
-            child: Text('These settings are no longer fully in effect '
-                '(a Windows update can reset them):\n\n${lines.join('\n')}')),
+            child: Text('Some settings are no longer fully in effect. '
+                'DRIFT means reset (a Windows update can do that); '
+                'WEAKER means applied by an older version at a lower '
+                'strength than the current one (for example tray '
+                'global switch only, or Copilot policy only without '
+                'uninstalling the app). Reapplying upgrades them:\n\n${lines.join('\n')}')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
               child: const Text('Leave it')),
           ElevatedButton(
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Reapply drifted')),
+              child: const Text('Reapply / upgrade')),
         ],
       ),
     );
