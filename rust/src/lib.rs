@@ -2063,6 +2063,20 @@ static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 static TRAY_EVENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // 1=open 2=quit
 static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ORIG_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUBCLASS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// X reaches the window as WM_SYSCOMMAND/SC_CLOSE first; only
+/// DefWindowProc turns that into WM_CLOSE. Intercept both: if
+/// anything downstream handles SC_CLOSE itself, WM_CLOSE may
+/// never be sent and close-to-tray silently quits instead
+/// (reported on v1.2.4: tray active, toggle on, X still quit).
+fn should_hide_on_close(msg: u32, wparam: usize, close_to_tray: bool, tray_active: bool) -> bool {
+    if !close_to_tray || !tray_active {
+        return false;
+    }
+    msg == 0x0010 // WM_CLOSE
+        || (msg == 0x0112 && (wparam & 0xFFF0) == 0xF060) // WM_SYSCOMMAND / SC_CLOSE
+}
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -2106,6 +2120,11 @@ fn apply_start_with_windows(on: bool) -> bool {
 }
 fn apply_close_to_tray(on: bool) -> bool {
     CLOSE_TO_TRAY.store(on, std::sync::atomic::Ordering::SeqCst);
+    // Turning it on must leave the close intercept actually
+    // installed, not just flip a flag nobody checks.
+    if on {
+        tray_win::ensure_subclass();
+    }
     true
 }
 /// Watcher tick: re-promote any tray icon registered since last tick.
@@ -2152,6 +2171,11 @@ mod tray_win {
         fn ShowWindow(h:Hwnd,cmd:i32)->i32;
         fn SetForegroundWindow(h:Hwnd)->i32;
         fn FindWindowW(cls:*const u16,name:*const u16)->Hwnd;
+        fn EnumWindows(cb:unsafe extern "system" fn(Hwnd,isize)->i32,param:isize)->i32;
+        fn GetWindowThreadProcessId(h:Hwnd,pid:*mut u32)->u32;
+        fn GetClassNameW(h:Hwnd,buf:*mut u16,max:i32)->i32;
+        fn GetWindowTextW(h:Hwnd,buf:*mut u16,max:i32)->i32;
+        fn GetWindowLongPtrW(h:Hwnd,idx:i32)->isize;
         fn SetWindowLongPtrW(h:Hwnd,idx:i32,val:isize)->isize;
         fn CallWindowProcW(prev:isize,h:Hwnd,m:u32,w:usize,l:isize)->isize;
         fn CreatePopupMenu()->Hwnd;
@@ -2171,14 +2195,81 @@ mod tray_win {
         fn GetModuleHandleW(name:*const u16)->Hwnd;
         fn CreateMutexW(attrs:*const core::ffi::c_void,initial:i32,name:*const u16)->Hwnd;
         fn GetLastError()->u32;
+        fn SetLastError(code:u32);
+        fn GetCurrentProcessId()->u32;
     }
     fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
-    const WM_TRAY:u32=0x8000+1; const WM_CLOSE:u32=0x0010;
+    const WM_TRAY:u32=0x8000+1;
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
-        if m==WM_CLOSE && CLOSE_TO_TRAY.load(Ordering::SeqCst) && TRAY_ACTIVE.load(Ordering::SeqCst){
+        if should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst)){
             ShowWindow(h,0); return 0;
         }
-        CallWindowProcW(ORIG_WNDPROC.load(Ordering::SeqCst) as isize,h,m,w,l)
+        let orig=ORIG_WNDPROC.load(Ordering::SeqCst) as isize;
+        // Never call a null proc: the old code installed the
+        // subclass before storing the original, so a message
+        // dispatched in between called address 0 and crashed
+        // the app on opening.
+        if orig==0 || orig==subclass_proc as usize as isize{
+            return DefWindowProcW(h,m,w,l);
+        }
+        CallWindowProcW(orig,h,m,w,l)
+    }
+    unsafe fn window_text(h:Hwnd,class:bool)->String{
+        let mut buf=[0u16;256];
+        let n=if class{GetClassNameW(h,buf.as_mut_ptr(),256)}else{GetWindowTextW(h,buf.as_mut_ptr(),256)};
+        if n<=0{String::new()}else{String::from_utf16_lossy(&buf[..n as usize])}
+    }
+    unsafe extern "system" fn find_main_cb(h:Hwnd,param:isize)->i32{
+        let mut pid:u32=0;
+        GetWindowThreadProcessId(h,&mut pid);
+        if pid!=GetCurrentProcessId(){return 1;}
+        // The Flutter runner's top-level window class. Matching
+        // by class + own process cannot land on another app's
+        // window or a stray same-titled window, which a plain
+        // FindWindowW(title) search could.
+        if window_text(h,true)=="FLUTTER_RUNNER_WIN32_WINDOW"{
+            *(param as *mut usize)=h as usize;
+            return 0;
+        }
+        1
+    }
+    /// Install (or re-install) the close intercept on the real
+    /// main window and verify it stuck. Called at tray start,
+    /// when the toggle turns on, and on every tray poll, so a
+    /// subclass that never landed — or was replaced — heals
+    /// within a second instead of X quitting forever.
+    pub fn ensure_subclass()->bool{
+        unsafe{
+            let mut found:usize=0;
+            EnumWindows(find_main_cb,&mut found as *mut usize as isize);
+            if found==0{
+                // Fallback: title search (older/other runner).
+                let h=FindWindowW(std::ptr::null(),wide("Utility Closet").as_ptr());
+                if !h.is_null(){found=h as usize;}
+            }
+            if found==0{
+                SUBCLASS_OK.store(false,Ordering::SeqCst);
+                return false;
+            }
+            let h=found as Hwnd;
+            MAIN_HWND.store(found,Ordering::SeqCst);
+            let mine=subclass_proc as usize as isize;
+            let current=GetWindowLongPtrW(h,-4);
+            if current==mine{
+                SUBCLASS_OK.store(true,Ordering::SeqCst);
+                return true;
+            }
+            // Chain to whatever proc is current now, then install.
+            ORIG_WNDPROC.store(current as usize,Ordering::SeqCst);
+            SetLastError(0);
+            let prev=SetWindowLongPtrW(h,-4,mine);
+            let ok=GetWindowLongPtrW(h,-4)==mine;
+            if ok && prev!=0 && prev!=mine{
+                ORIG_WNDPROC.store(prev as usize,Ordering::SeqCst);
+            }
+            SUBCLASS_OK.store(ok,Ordering::SeqCst);
+            ok
+        }
     }
     unsafe fn show_main(){
         let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd;
@@ -2208,23 +2299,19 @@ mod tray_win {
     }
     pub fn start(close_to_tray:bool, hide:bool)->bool{
         CLOSE_TO_TRAY.store(close_to_tray,Ordering::SeqCst);
+        // Install + verify the close intercept synchronously so
+        // "tray active" in the log means X really is intercepted,
+        // not merely that a thread was spawned.
+        let mut subclassed=false;
+        for _ in 0..25{
+            if ensure_subclass(){subclassed=true;break;}
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if hide{ hide_main(); }
         if TRAY_ACTIVE.swap(true,Ordering::SeqCst){
-            if hide{ unsafe{ let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd; if !h.is_null(){ShowWindow(h,0);} } }
-            return true;
+            return subclassed;
         }
         std::thread::spawn(move||unsafe{
-            // Find + subclass the Flutter main window.
-            for _ in 0..50{
-                let h=FindWindowW(std::ptr::null(),wide("Utility Closet").as_ptr());
-                if !h.is_null(){
-                    MAIN_HWND.store(h as usize,Ordering::SeqCst);
-                    let prev=SetWindowLongPtrW(h,-4,subclass_proc as usize as isize);
-                    ORIG_WNDPROC.store(prev as usize,Ordering::SeqCst);
-                    if hide{ ShowWindow(h,0); }
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
             let cls=wide("UtilityClosetTray");
             let wc=WndClassW{style:0,wnd_proc:Some(tray_proc),cls_extra:0,wnd_extra:0,instance:GetModuleHandleW(std::ptr::null()),icon:std::ptr::null_mut(),cursor:std::ptr::null_mut(),background:std::ptr::null_mut(),menu_name:std::ptr::null(),class_name:cls.as_ptr()};
             RegisterClassW(&wc);
@@ -2243,7 +2330,7 @@ mod tray_win {
             }
             Shell_NotifyIconW(2,&mut data);
         });
-        true
+        subclassed
     }
     pub fn hide_main(){ unsafe{ let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd; if !h.is_null(){ShowWindow(h,0);} } }
     /// Claim the single-instance mutex. Returns true when this
@@ -2282,6 +2369,7 @@ mod tray_win {
 #[cfg(not(windows))]
 mod tray_win {
     pub fn start(_c:bool,_h:bool)->bool{false}
+    pub fn ensure_subclass()->bool{false}
     pub fn hide_main(){}
     pub fn claim_single_instance(_tray:bool)->bool{true}
 }
@@ -2490,6 +2578,8 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
             if close_tray { "X hides to tray; Quit from tray icon".into() } else { "X quits normally".into() }),
         check("Tray icon", !close_tray || TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
             if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) { "Tray icon active".into() } else { "Tray icon not active this session".into() }),
+        check("Close intercept", !close_tray || SUBCLASS_OK.load(std::sync::atomic::Ordering::SeqCst),
+            if SUBCLASS_OK.load(std::sync::atomic::Ordering::SeqCst) { "Close intercept installed on the main window".into() } else { "Close intercept NOT installed — X will quit".into() }),
     ]);
     let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item, start_item, close_item];
     let drifted: Vec<String> = items.iter()
@@ -3271,7 +3361,7 @@ pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
     let close = v.get("close_to_tray").and_then(|x| x.as_bool()).unwrap_or(false);
     let hide = v.get("hide").and_then(|x| x.as_bool()).unwrap_or(false);
     let ok = tray_win::start(close, hide);
-    json_ptr(serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit)."} else {"Tray icon could not be created."}]}))
+    json_ptr(serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit). Close intercept installed on the main window."} else {"Tray icon started but the close intercept could not be installed on the main window — X may quit instead of hiding."}]}))
 }
 #[no_mangle]
 pub extern "C" fn uc_single_instance(input: *const c_char) -> *mut c_char {
@@ -3281,6 +3371,11 @@ pub extern "C" fn uc_single_instance(input: *const c_char) -> *mut c_char {
 }
 #[no_mangle]
 pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
+    // Re-assert the close intercept: if it never landed or was
+    // replaced, this heals it within one poll (700 ms).
+    if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        tray_win::ensure_subclass();
+    }
     let ev = TRAY_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst);
     json_ptr(serde_json::json!({"event": match ev {1=>"open",2=>"quit",_=>""}}))
 }
@@ -3674,6 +3769,16 @@ mod tests {
         assert_eq!(single_instance_decision(false, true), SingleInstance::First);
         assert_eq!(single_instance_decision(true, false), SingleInstance::FocusExisting);
         assert_eq!(single_instance_decision(true, true), SingleInstance::ExitQuietly);
+    }
+
+    #[test]
+    fn close_to_tray_intercepts_wm_close_and_sc_close() {
+        assert!(should_hide_on_close(0x0010, 0, true, true)); // WM_CLOSE
+        assert!(should_hide_on_close(0x0112, 0xF060, true, true)); // SC_CLOSE
+        assert!(should_hide_on_close(0x0112, 0xF063, true, true)); // SC_CLOSE low bits vary
+        assert!(!should_hide_on_close(0x0112, 0xF020, true, true)); // SC_MINIMIZE
+        assert!(!should_hide_on_close(0x0010, 0, false, true));
+        assert!(!should_hide_on_close(0x0010, 0, true, false));
     }
 
     #[test]
