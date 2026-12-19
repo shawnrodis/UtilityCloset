@@ -274,6 +274,9 @@ class _ClosetHomeState extends State<ClosetHome> {
       try {
         final r = await RustBridge.trayPoll();
         if (r['event'] == 'quit') exit(0);
+        // Reopening from the tray counts as an opening: re-check
+        // for updates so a patch published while hidden is noticed.
+        if (r['event'] == 'open') _checkUpdates(silent: true);
       } catch (_) {}
     });
     _watchTimer?.cancel();

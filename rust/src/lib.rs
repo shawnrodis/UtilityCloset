@@ -2882,10 +2882,16 @@ fn build_update_bat(installer: &str, fingerprint: &str, silent: bool, current_ex
     let mut bat = String::from("@echo off\r\ntimeout /t 2 /nobreak >nul\r\n");
     if silent {
         bat.push_str(&format!("\"{installer}\" /S\r\n"));
-        bat.push_str("if errorlevel 1 goto manual\r\n");
+        bat.push_str("if not errorlevel 1 goto record\r\n");
+        // Manual fallback: wait for the interactive install, then
+        // fall through to recording the fingerprint and relaunching
+        // (same as the silent path) instead of skipping both.
+        bat.push_str(":manual\r\n");
+        bat.push_str(&format!("start /wait \"\" \"{installer}\"\r\n"));
     } else {
         bat.push_str(&format!("start /wait \"\" \"{installer}\"\r\n"));
     }
+    bat.push_str(":record\r\n");
     if !fp_escaped.is_empty() {
         bat.push_str("if not exist \"%APPDATA%\\UtilityCloset\" mkdir \"%APPDATA%\\UtilityCloset\"\r\n");
         bat.push_str(&format!(
@@ -2896,12 +2902,7 @@ fn build_update_bat(installer: &str, fingerprint: &str, silent: bool, current_ex
     bat.push_str("  start \"\" \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\"\r\n");
     bat.push_str(") else (\r\n");
     bat.push_str(&format!("  start \"\" \"{current_exe}\"\r\n"));
-    bat.push_str(")\r\ngoto done\r\n");
-    if silent {
-        bat.push_str(":manual\r\n");
-        bat.push_str(&format!("start \"\" \"{installer}\"\r\n"));
-    }
-    bat.push_str(":done\r\ndel \"%~f0\"\r\n");
+    bat.push_str(")\r\n:done\r\ndel \"%~f0\"\r\n");
     bat
 }
 
@@ -3738,8 +3739,15 @@ mod tests {
         let fp = "UtilityCloset-Setup-v1.2.0.exe|123|2026-12-17T00:00:00Z|sha256:abc";
         let bat = build_update_bat(r"C:\Temp\UtilityCloset-Setup-v1.2.0.exe", fp, true, r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe");
         assert!(bat.contains("\"C:\\Temp\\UtilityCloset-Setup-v1.2.0.exe\" /S"), "{bat}");
-        assert!(bat.contains("if errorlevel 1 goto manual"));
+        assert!(bat.contains("if not errorlevel 1 goto record"));
         assert!(bat.contains(":manual"));
+        // Manual fallback waits, then falls through to the
+        // fingerprint write and relaunch instead of skipping them.
+        let manual_at = bat.find(":manual").unwrap();
+        let wait_at = bat.find("start /wait").unwrap();
+        let record_at = bat.find(":record").unwrap();
+        let state_at = bat.find("update-state.json").unwrap();
+        assert!(manual_at < wait_at && wait_at < record_at && record_at < state_at, "{bat}");
         // Fingerprint pipes caret-escaped so cmd does not pipe the echo.
         assert!(bat.contains("UtilityCloset-Setup-v1.2.0.exe^|123^|"), "{bat}");
         assert!(bat.contains("update-state.json"));
