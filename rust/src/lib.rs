@@ -2066,6 +2066,28 @@ static ORIG_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
+/// Single instance: only one Utility Closet may run. A second
+/// launch focuses the running window instead of opening another
+/// copy (each copy also made its own tray icon, so two launches
+/// meant two taskbar/tray icons). A second `--tray` launch
+/// (Start with Windows while already running) exits quietly
+/// without popping the window up.
+#[derive(Debug, PartialEq)]
+enum SingleInstance {
+    First,
+    FocusExisting,
+    ExitQuietly,
+}
+fn single_instance_decision(already_running: bool, tray_launch: bool) -> SingleInstance {
+    if !already_running {
+        SingleInstance::First
+    } else if tray_launch {
+        SingleInstance::ExitQuietly
+    } else {
+        SingleInstance::FocusExisting
+    }
+}
+
 fn current_exe_path() -> String {
     std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
 }
@@ -2145,7 +2167,11 @@ mod tray_win {
         fn ExtractIconExW(file:*const u16,index:i32,large:*mut Hwnd,small:*mut Hwnd,count:u32)->u32;
     }
     #[link(name="kernel32")]
-    extern "system" { fn GetModuleHandleW(name:*const u16)->Hwnd; }
+    extern "system" {
+        fn GetModuleHandleW(name:*const u16)->Hwnd;
+        fn CreateMutexW(attrs:*const core::ffi::c_void,initial:i32,name:*const u16)->Hwnd;
+        fn GetLastError()->u32;
+    }
     fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
     const WM_TRAY:u32=0x8000+1; const WM_CLOSE:u32=0x0010;
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
@@ -2220,9 +2246,45 @@ mod tray_win {
         true
     }
     pub fn hide_main(){ unsafe{ let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd; if !h.is_null(){ShowWindow(h,0);} } }
+    /// Claim the single-instance mutex. Returns true when this
+    /// process is the one instance and should start normally.
+    /// The mutex handle is deliberately never closed: it is held
+    /// for the life of the process and released by Windows on
+    /// exit (including the updater's exit-and-relaunch).
+    pub fn claim_single_instance(tray_launch:bool)->bool{
+        const ERROR_ALREADY_EXISTS:u32=183;
+        unsafe{
+            let handle=CreateMutexW(std::ptr::null(),0,wide(r"Local\UtilityClosetSingleInstance").as_ptr());
+            // Fail open: if the mutex cannot be created for some
+            // other reason, starting normally beats not starting.
+            let already=!handle.is_null() && GetLastError()==ERROR_ALREADY_EXISTS;
+            match single_instance_decision(already,tray_launch){
+                SingleInstance::First=>true,
+                SingleInstance::ExitQuietly=>false,
+                SingleInstance::FocusExisting=>{
+                    // The running copy may still be starting (its
+                    // window not created yet) — wait briefly for it.
+                    for _ in 0..15{
+                        let h=FindWindowW(std::ptr::null(),wide("Utility Closet").as_ptr());
+                        if !h.is_null(){
+                            ShowWindow(h,9); // SW_RESTORE: unhide from tray / unminimize
+                            SetForegroundWindow(h);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    false
+                }
+            }
+        }
+    }
 }
 #[cfg(not(windows))]
-mod tray_win { pub fn start(_c:bool,_h:bool)->bool{false} pub fn hide_main(){} }
+mod tray_win {
+    pub fn start(_c:bool,_h:bool)->bool{false}
+    pub fn hide_main(){}
+    pub fn claim_single_instance(_tray:bool)->bool{true}
+}
 
 const INTENDED_KEYS: [(&str, &str); 8] = [
     ("forced_shutdown", "IntendedForcedShutdown"),
@@ -3212,6 +3274,12 @@ pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
     json_ptr(serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit)."} else {"Tray icon could not be created."}]}))
 }
 #[no_mangle]
+pub extern "C" fn uc_single_instance(input: *const c_char) -> *mut c_char {
+    let v: serde_json::Value = serde_json::from_str(&cstr_to_string(input)).unwrap_or_default();
+    let tray = v.get("tray").and_then(|x| x.as_bool()).unwrap_or(false);
+    json_ptr(serde_json::json!({"first": tray_win::claim_single_instance(tray)}))
+}
+#[no_mangle]
 pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
     let ev = TRAY_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst);
     json_ptr(serde_json::json!({"event": match ev {1=>"open",2=>"quit",_=>""}}))
@@ -3598,6 +3666,14 @@ mod tests {
         assert_eq!(back.dismissed_fingerprint, "b|2");
         assert_eq!(load_update_state_from(&dir.join("missing.json")).installed_fingerprint, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_second_launch_never_starts() {
+        assert_eq!(single_instance_decision(false, false), SingleInstance::First);
+        assert_eq!(single_instance_decision(false, true), SingleInstance::First);
+        assert_eq!(single_instance_decision(true, false), SingleInstance::FocusExisting);
+        assert_eq!(single_instance_decision(true, true), SingleInstance::ExitQuietly);
     }
 
     #[test]

@@ -55,6 +55,12 @@ double uiScaleForSize(double width, double height) {
 bool startMinimizedToTray = false;
 void main(List<String> args) {
   startMinimizedToTray = args.contains('--tray');
+  // One instance only: a second launch focuses the running
+  // window (a --tray launch exits quietly) instead of opening
+  // another copy with its own tray icon.
+  if (!RustBridge.claimSingleInstance(tray: startMinimizedToTray)) {
+    exit(0);
+  }
   runApp(const UtilityClosetApp());
 }
 

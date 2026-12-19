@@ -178,6 +178,17 @@ class RustBridge {
       _iso('uc_tray_start',
           jsonEncode({'close_to_tray': closeToTray, 'hide': hide}));
   static Future<Map<String, dynamic>> trayPoll() => _isoNoArg('uc_tray_poll');
+
+  /// Synchronous on purpose: called from main() before runApp.
+  /// True when this process is the one instance. When another
+  /// copy is already running, the Rust core focuses its window
+  /// (or stays quiet for a --tray launch) and this returns
+  /// false so the second launch exits without a window or a
+  /// second tray icon.
+  static bool claimSingleInstance({required bool tray}) {
+    final r = _decode(_call('uc_single_instance', jsonEncode({'tray': tray})));
+    return r['first'] == true;
+  }
   static Future<Map<String, dynamic>> watchTray() => _isoNoArg('uc_watch_tray');
   static Future<Map<String, dynamic>> uninstallCopilot() =>
       _isoNoArg('uc_uninstall_copilot_app');
