@@ -20,8 +20,8 @@ RequestExecutionLevel admin
 ShowInstDetails show
 
 !include "MUI2.nsh"
-!define MUI_ICON "..\assets\UtilityCloset3.ico"
-!define MUI_UNICON "..\assets\UtilityCloset3.ico"
+!define MUI_ICON "..\assets\UtilityCloset4.ico"
+!define MUI_UNICON "..\assets\UtilityCloset4.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY

@@ -1,7 +1,7 @@
 # The Utility Closet
 
 <p align="center">
-  <img src="assets/icon3.png" alt="Utility Closet icon" width="128">
+  <img src="assets/icon4.png" alt="Utility Closet icon" width="128">
 </p>
 
 Windows maintenance chores in one window: network drives, printers,
