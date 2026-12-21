@@ -20,8 +20,8 @@ RequestExecutionLevel admin
 ShowInstDetails show
 
 !include "MUI2.nsh"
-!define MUI_ICON "..\assets\UtilityCloset.ico"
-!define MUI_UNICON "..\assets\UtilityCloset.ico"
+!define MUI_ICON "..\assets\UtilityCloset2.ico"
+!define MUI_UNICON "..\assets\UtilityCloset2.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -51,7 +51,8 @@ Section "${APP_NAME}" SecApp
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\utility_closet_flutter.exe" "" "$INSTDIR\utility_closet_flutter.exe" 0
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
+  Exec 'ie4uinit.exe -show'
 
   Delete "$SMPROGRAMS\The Utility Closet\*.lnk"
   RMDir "$SMPROGRAMS\The Utility Closet"

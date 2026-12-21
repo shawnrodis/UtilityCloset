@@ -1,7 +1,7 @@
 # The Utility Closet
 
 <p align="center">
-  <img src="assets/icon.png?v=20261221" alt="Utility Closet icon" width="128">
+  <img src="assets/icon2.png" alt="Utility Closet icon" width="128">
 </p>
 
 Windows maintenance chores in one window: network drives, printers,
@@ -43,7 +43,8 @@ actually worked, and update checks now repeat while the app sits
 in the tray.
 
 Patched Dec 21: new app icon (installer, shortcuts, tray, and
-title bar); no other changes.
+title bar), with cache-busted icon filenames so Windows picks it
+up instead of the cached old one; no other changes.
 
 ## What's new in v1.2.3
 
