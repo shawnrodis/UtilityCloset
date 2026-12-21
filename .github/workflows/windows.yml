@@ -57,8 +57,8 @@ jobs:
           # linker generate requireAdministrator too, so both agree.
           Add-Content app/windows/runner/CMakeLists.txt 'target_link_options(${BINARY_NAME} PRIVATE "/MANIFESTUAC:level=''requireAdministrator''")'
           if (-not (Select-String -Path app/windows/runner/CMakeLists.txt -Pattern 'MANIFESTUAC' -Quiet)) { throw "linker UAC flag not appended" }
-          if (Test-Path assets/UtilityCloset2.ico) {
-            Copy-Item -Force assets/UtilityCloset2.ico app/windows/runner/resources/app_icon.ico
+          if (Test-Path assets/UtilityCloset3.ico) {
+            Copy-Item -Force assets/UtilityCloset3.ico app/windows/runner/resources/app_icon.ico
           }
           # Window title: flutter create names the native window after the
           # project (utility_closet_flutter) — replace it with the app name,
