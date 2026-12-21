@@ -1,5 +1,9 @@
 # The Utility Closet
 
+<p align="center">
+  <img src="assets/icon.png?v=20261221" alt="Utility Closet icon" width="128">
+</p>
+
 Windows maintenance chores in one window: network drives, printers,
 backup and restore, SFC and DISM repairs, cache resets, and toggles
 for common Windows annoyances. No command line needed.
@@ -37,6 +41,9 @@ desktop shortcuts and an uninstaller.
 Fixes the Start with Windows toggle reporting failure when it had
 actually worked, and update checks now repeat while the app sits
 in the tray.
+
+Patched Dec 21: new app icon (installer, shortcuts, tray, and
+title bar); no other changes.
 
 ## What's new in v1.2.3
 
