@@ -1902,7 +1902,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       ]),
       const SizedBox(height: 12),
       _card('Display Cache', [
-        ElevatedButton(
+        FilledButton(
             onPressed: () async {
               final yes = await _confirmDialog(
                 'Clear Display Cache',
@@ -1916,7 +1916,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       ]),
       const SizedBox(height: 12),
       _card('Icon Cache', [
-        ElevatedButton(
+        FilledButton(
             onPressed: () async {
               final yes = await _confirmDialog(
                 'Rebuild Icon Cache',
@@ -1941,7 +1941,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                   ['/Online', '/Cleanup-Image', '/ScanHealth'],
                   '/Online /Cleanup-Image /ScanHealth'),
               child: const Text('Scan Health')),
-          ElevatedButton(
+          FilledButton(
               onPressed: () => _runDism(
                   ['/Online', '/Cleanup-Image', '/RestoreHealth'],
                   '/Online /Cleanup-Image /RestoreHealth'),
