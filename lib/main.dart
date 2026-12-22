@@ -274,6 +274,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _started = false;
   final _shotKey = GlobalKey();
   final _contentScroll = ScrollController();
+  final _logScroll = ScrollController();
   bool _capturing = false;
   String _shotStatus = '';
 
@@ -290,6 +291,8 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   void _logLine(String msg) {
+    final wasNearBottom = !_logScroll.hasClients ||
+        _logScroll.position.maxScrollExtent - _logScroll.offset < 120;
     setState(() {
       _log += '[${_ts()}] $msg\n';
       if (_log.length > 49152) {
@@ -298,6 +301,15 @@ class _ClosetHomeState extends State<ClosetHome> {
         if (pos >= 0) _log = _log.substring(pos + 1);
       }
     });
+    // Log page refreshes live: follow new lines when already
+    // near the bottom (don't yank the view while reading up).
+    if (wasNearBottom) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_logScroll.hasClients) {
+          _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
+        }
+      });
+    }
   }
 
   void _logLines(dynamic logs) {
@@ -2151,6 +2163,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                 145)
             .clamp(200.0, 4000.0),
         child: SingleChildScrollView(
+          controller: _logScroll,
           child: SelectableText(_log,
               style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5, height: 1.45)),
         ),

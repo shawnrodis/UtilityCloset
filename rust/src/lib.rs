@@ -1734,7 +1734,7 @@ fn apply_print_screen_snipping(on: bool) -> bool {
     // up, give it a moment to (un)register and verify.
     if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         for _ in 0..25 {
-            if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) == on { break; }
+            if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) == on && (!on || PRINT_SCREEN_HOOK.load(std::sync::atomic::Ordering::SeqCst) != 0) { break; }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) != on {
@@ -2132,6 +2132,20 @@ fn drain_pending_log() -> Vec<String> {
     PENDING_LOG.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
 }
 static PRINT_SCREEN_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRINT_SCREEN_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_PRINT_SCREEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// True once per physical press: the low-level hook and the
+/// registered hotkey can both fire for one press, and Windows'
+/// own Print Screen snipping can swallow the hotkey entirely
+/// (registered OK, WM_HOTKEY never arrives) — which is why
+/// presses went unlogged. Dedupe within 900 ms.
+fn claim_print_screen_press() -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let last = LAST_PRINT_SCREEN_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if now.saturating_sub(last) < 900 { return false; }
+    LAST_PRINT_SCREEN_MS.store(now, std::sync::atomic::Ordering::SeqCst);
+    true
+}
 static TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// X reaches the window as WM_SYSCOMMAND/SC_CLOSE first; only
@@ -2257,6 +2271,32 @@ mod tray_win {
         fn UnregisterHotKey(h:Hwnd,id:i32)->i32;
         fn IsWindowVisible(h:Hwnd)->i32;
         fn GetForegroundWindow()->Hwnd;
+        fn SetWindowsHookExW(id:i32,proc:unsafe extern "system" fn(i32,usize,isize)->isize,inst:Hwnd,tid:u32)->Hwnd;
+        fn UnhookWindowsHookEx(h:Hwnd)->i32;
+        fn CallNextHookEx(h:Hwnd,code:i32,w:usize,l:isize)->isize;
+        fn GetAsyncKeyState(vk:i32)->i16;
+    }
+    #[repr(C)]
+    struct KbdLlHook { vk_code:u32, scan_code:u32, flags:u32, time:u32, extra:usize }
+    /// WH_KEYBOARD_LL: sees Print Screen before Windows' own
+    /// snipping handling swallows it. Plain press only —
+    /// Alt/Win/Ctrl combos pass through untouched. Returning 1
+    /// suppresses the key so Windows does not also open its
+    /// own snip on top of ours.
+    unsafe extern "system" fn keyboard_hook(code:i32,w:usize,l:isize)->isize{
+        if code>=0 && (w==0x0100 || w==0x0104) { // WM_KEYDOWN / WM_SYSKEYDOWN
+            let kb=&*(l as *const KbdLlHook);
+            if kb.vk_code==0x2C && PRINT_SCREEN_SNIPPING.load(Ordering::SeqCst) {
+                let held=|vk:i32| GetAsyncKeyState(vk)<0;
+                if held(0x12)||held(0x5B)||held(0x5C)||held(0x11) {
+                    push_pending_log("Print Screen pressed with Alt/Win/Ctrl — left to Windows (not intercepted).".into());
+                } else {
+                    if claim_print_screen_press() { launch_new_snip_logged(); }
+                    return 1;
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(),code,w,l)
     }
     #[link(name="shell32")]
     extern "system" {
@@ -2291,12 +2331,25 @@ mod tray_win {
                 if ok{
                     push_pending_log("Print Screen hotkey registered (aggressive new-snip mode).".into());
                 }else{
-                    push_pending_log(format!("ERROR: Print Screen hotkey registration failed (error {}) — another app may own Print Screen; will keep retrying while the toggle is on.",GetLastError()));
+                    push_pending_log(format!("ERROR: Print Screen hotkey registration failed (error {}) — keyboard hook still covers presses; will keep retrying.",GetLastError()));
                 }
             }
-        } else if PRINT_SCREEN_HOTKEY.swap(false,Ordering::SeqCst){
-            UnregisterHotKey(h,HOTKEY_ID);
-            push_pending_log("Print Screen hotkey unregistered (toggle off).".into());
+            if PRINT_SCREEN_HOOK.load(Ordering::SeqCst)==0{
+                let hook=SetWindowsHookExW(13,keyboard_hook,GetModuleHandleW(std::ptr::null()),0);
+                PRINT_SCREEN_HOOK.store(hook as usize,Ordering::SeqCst);
+                if hook.is_null(){
+                    push_pending_log(format!("ERROR: Print Screen keyboard hook failed (error {}) — presses may not be logged if Windows swallows the hotkey.",GetLastError()));
+                }else{
+                    push_pending_log("Print Screen keyboard hook installed — every press will be logged.".into());
+                }
+            }
+        } else {
+            let hook=PRINT_SCREEN_HOOK.swap(0,Ordering::SeqCst);
+            if hook!=0{ UnhookWindowsHookEx(hook as Hwnd); }
+            if PRINT_SCREEN_HOTKEY.swap(false,Ordering::SeqCst){
+                UnregisterHotKey(h,HOTKEY_ID);
+                push_pending_log("Print Screen hotkey unregistered (toggle off).".into());
+            }
         }
     }
     pub fn sync_print_screen_hotkey(){
@@ -2469,7 +2522,8 @@ mod tray_win {
     }
     unsafe extern "system" fn tray_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
         if m==0x0312 && w as i32==HOTKEY_ID{ // WM_HOTKEY
-            launch_new_snip_logged();
+            if claim_print_screen_press() { launch_new_snip_logged(); }
+            else { push_pending_log("Print Screen hotkey also fired for the same press (already handled by keyboard hook).".into()); }
             return 0;
         }
         if m==WM_SYNC_HOTKEY{
@@ -2809,7 +2863,7 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let print_item = audit_item("print_screen_snipping", "Print Screen opens Snipping Tool", print_screen, is_print_screen_registry_on(), vec![
         check("PrintScreenKeyForSnippingEnabled", is_print_screen_registry_on() == print_screen,
             format!("PrintScreenKeyForSnippingEnabled = {} (expected {})", if is_print_screen_registry_on() { "1" } else { "0 or missing" }, if print_screen { "1" } else { "0" })),
-        check("Resident hotkey", !print_screen || PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst),
+        check("Resident hotkey", !print_screen || (PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) && PRINT_SCREEN_HOOK.load(std::sync::atomic::Ordering::SeqCst)!=0) || PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst),
             if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) { "Print Screen hotkey registered (new snip even if Snipping Tool is open)".into() } else { "Hotkey not registered this session — Windows setting still applies".into() }),
     ]);
     let arrows_item = audit_item("hide_shortcut_arrows", "Hide shortcut arrows", hide_arrows, is_hide_shortcut_arrows(), vec![
@@ -3638,7 +3692,8 @@ pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
         // hotkey is not registered (another app grabbed it, or
         // registration failed at start), keep retrying.
         if PRINT_SCREEN_SNIPPING.load(std::sync::atomic::Ordering::SeqCst)
-            && !PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) {
+            && (!PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst)
+                || PRINT_SCREEN_HOOK.load(std::sync::atomic::Ordering::SeqCst) == 0) {
             tray_win::sync_print_screen_hotkey();
         }
     }
