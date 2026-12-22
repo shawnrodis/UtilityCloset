@@ -2238,7 +2238,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 10),
+                    padding: EdgeInsets.fromLTRB(16, 12, 16, 8),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -2280,9 +2280,9 @@ class _ClosetHomeState extends State<ClosetHome> {
                       ),
                     );
                   }),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 6),
                   const Divider(height: 1),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: FilledButton(
