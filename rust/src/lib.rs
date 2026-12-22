@@ -1718,9 +1718,10 @@ fn apply_classic_context_menu(on: bool) -> bool {
 ///    Snipping Tool is already open (the Windows setting alone
 ///    can just focus the existing window, which is the
 ///    unreliability this exists to fix).
-/// Default on (no recorded intent yet).
+/// Default OFF (no recorded intent yet) — aggressive hotkey
+/// interception is opt-in. A recorded choice is preserved.
 fn print_screen_snipping_intended() -> bool {
-    intended_states().get("print_screen_snipping").copied().unwrap_or(true)
+    intended_states().get("print_screen_snipping").copied().unwrap_or(false)
 }
 fn is_print_screen_registry_on() -> bool {
     reg_dword(r"HKCU\Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled") == Some(1)
@@ -2115,7 +2116,21 @@ static TRAY_EVENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ORIG_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUBCLASS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PRINT_SCREEN_SNIPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PRINT_SCREEN_SNIPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Log lines produced on the tray thread (Print Screen presses,
+/// hotkey registration) waiting for the UI poll to drain them
+/// into the Log page. Capped so a stuck UI can't grow it forever.
+static PENDING_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+fn push_pending_log(line: String) {
+    if let Ok(mut q) = PENDING_LOG.lock() {
+        if q.len() < 200 {
+            q.push(line);
+        }
+    }
+}
+fn drain_pending_log() -> Vec<String> {
+    PENDING_LOG.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
 static PRINT_SCREEN_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2240,6 +2255,8 @@ mod tray_win {
         fn PostMessageW(h:Hwnd,m:u32,w:usize,l:isize)->i32;
         fn RegisterHotKey(h:Hwnd,id:i32,modifiers:u32,vk:u32)->i32;
         fn UnregisterHotKey(h:Hwnd,id:i32)->i32;
+        fn IsWindowVisible(h:Hwnd)->i32;
+        fn GetForegroundWindow()->Hwnd;
     }
     #[link(name="shell32")]
     extern "system" {
@@ -2254,6 +2271,9 @@ mod tray_win {
         fn GetLastError()->u32;
         fn SetLastError(code:u32);
         fn GetCurrentProcessId()->u32;
+        fn OpenProcess(access:u32,inherit:i32,pid:u32)->Hwnd;
+        fn QueryFullProcessImageNameW(h:Hwnd,flags:u32,buf:*mut u16,size:*mut u32)->i32;
+        fn CloseHandle(h:Hwnd)->i32;
     }
     fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
     const WM_TRAY:u32=0x8000+1;
@@ -2265,24 +2285,111 @@ mod tray_win {
         if PRINT_SCREEN_SNIPPING.load(Ordering::SeqCst){
             if !PRINT_SCREEN_HOTKEY.load(Ordering::SeqCst){
                 // MOD_NOREPEAT (0x4000), VK_SNAPSHOT (0x2C).
+                SetLastError(0);
                 let ok=RegisterHotKey(h,HOTKEY_ID,0x4000,0x2C)!=0;
                 PRINT_SCREEN_HOTKEY.store(ok,Ordering::SeqCst);
+                if ok{
+                    push_pending_log("Print Screen hotkey registered (aggressive new-snip mode).".into());
+                }else{
+                    push_pending_log(format!("ERROR: Print Screen hotkey registration failed (error {}) — another app may own Print Screen; will keep retrying while the toggle is on.",GetLastError()));
+                }
             }
         } else if PRINT_SCREEN_HOTKEY.swap(false,Ordering::SeqCst){
             UnregisterHotKey(h,HOTKEY_ID);
+            push_pending_log("Print Screen hotkey unregistered (toggle off).".into());
         }
     }
     pub fn sync_print_screen_hotkey(){
         let h=TRAY_HWND.load(Ordering::SeqCst);
         if h!=0{ unsafe{ PostMessageW(h as Hwnd,WM_SYNC_HOTKEY,0,0); } }
     }
-    unsafe fn launch_new_snip(){
-        // ms-screenclip: starts a fresh snip session even when
-        // Snipping Tool is already open.
-        let r=ShellExecuteW(std::ptr::null_mut(),wide("open").as_ptr(),wide("ms-screenclip:").as_ptr(),std::ptr::null(),std::ptr::null(),1);
-        if (r as usize)<=32{
-            let _=new_cmd("explorer.exe").arg("ms-screenclip:").spawn();
+    /// Visible top-level windows owned by Snipping Tool /
+    /// ScreenClippingHost, as (hwnd, title). Process image name
+    /// is the reliable identifier — titles/classes vary.
+    unsafe fn snipping_windows()->Vec<(usize,String)>{
+        unsafe extern "system" fn cb(h:Hwnd,param:isize)->i32{
+            if IsWindowVisible(h)==0{return 1;}
+            let mut pid:u32=0;
+            GetWindowThreadProcessId(h,&mut pid);
+            if pid==0||pid==GetCurrentProcessId(){return 1;}
+            // PROCESS_QUERY_LIMITED_INFORMATION (0x1000).
+            let proc=OpenProcess(0x1000,0,pid);
+            if proc.is_null(){return 1;}
+            let mut buf=[0u16;512];
+            let mut size=512u32;
+            let ok=QueryFullProcessImageNameW(proc,0,buf.as_mut_ptr(),&mut size);
+            CloseHandle(proc);
+            if ok==0{return 1;}
+            let path=String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
+            if path.ends_with("snippingtool.exe")||path.ends_with("screenclippinghost.exe"){
+                let out=&mut *(param as *mut Vec<(usize,String)>);
+                out.push((h as usize,window_text(h,false)));
+            }
+            1
         }
+        let mut out:Vec<(usize,String)>=Vec::new();
+        EnumWindows(cb,&mut out as *mut _ as isize);
+        out
+    }
+    /// Wait for a snip window that is new since `before`, or a
+    /// pre-existing one taking foreground (already-active snip).
+    unsafe fn wait_for_snip(before:&[(usize,String)],timeout_ms:u64)->Option<String>{
+        let start=std::time::Instant::now();
+        loop{
+            let now=snipping_windows();
+            for (hwnd,title) in &now{
+                if !before.iter().any(|(b,_)|b==hwnd){
+                    return Some(format!("new snip window '{}' after {} ms",if title.is_empty(){"(untitled overlay)"}else{title},start.elapsed().as_millis()));
+                }
+            }
+            let fg=GetForegroundWindow() as usize;
+            if let Some((_,title))=now.iter().find(|(hwnd,_)|*hwnd==fg){
+                return Some(format!("Snipping Tool window '{}' in foreground after {} ms",if title.is_empty(){"(untitled overlay)"}else{title},start.elapsed().as_millis()));
+            }
+            if start.elapsed().as_millis() as u64>=timeout_ms{return None;}
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    /// Every press is logged, each launch attempt is logged, and
+    /// success is only claimed when a snip window is actually
+    /// seen. Attempts escalate until one lands:
+    /// ms-screenclip: -> explorer ms-screenclip: -> snippingtool /clip.
+    fn launch_new_snip_logged(){
+        std::thread::spawn(||unsafe{
+            push_pending_log("Print Screen pressed — starting a new snip…".into());
+            let before=snipping_windows();
+            if !before.is_empty(){
+                push_pending_log(format!("Print Screen: Snipping Tool already has {} visible window(s); a fresh session is still being forced.",before.len()));
+            }
+            // Attempt 1: protocol handler (fresh session even if open).
+            let r=ShellExecuteW(std::ptr::null_mut(),wide("open").as_ptr(),wide("ms-screenclip:").as_ptr(),std::ptr::null(),std::ptr::null(),1);
+            push_pending_log(format!("Print Screen: launched ms-screenclip: (ShellExecute result {}).",r as usize));
+            if let Some(how)=wait_for_snip(&before,1500){
+                push_pending_log(format!("Print Screen: Snipping Tool opened — {how}."));
+                return;
+            }
+            push_pending_log("Print Screen: no snip window seen after ms-screenclip: — retrying via Explorer…".into());
+            // Attempt 2: same protocol through Explorer.
+            match new_cmd("explorer.exe").arg("ms-screenclip:").spawn(){
+                Ok(_)=>push_pending_log("Print Screen: launched explorer.exe ms-screenclip:.".into()),
+                Err(e)=>push_pending_log(format!("ERROR: Print Screen: explorer.exe launch failed: {e}")),
+            }
+            if let Some(how)=wait_for_snip(&before,1500){
+                push_pending_log(format!("Print Screen: Snipping Tool opened — {how}."));
+                return;
+            }
+            push_pending_log("Print Screen: still no snip window — retrying with snippingtool.exe /clip…".into());
+            // Attempt 3: the exe directly, /clip = new snip.
+            match new_cmd("snippingtool.exe").arg("/clip").spawn(){
+                Ok(_)=>push_pending_log("Print Screen: launched snippingtool.exe /clip.".into()),
+                Err(e)=>push_pending_log(format!("ERROR: Print Screen: snippingtool.exe launch failed: {e}")),
+            }
+            if let Some(how)=wait_for_snip(&before,2500){
+                push_pending_log(format!("Print Screen: Snipping Tool opened — {how}."));
+                return;
+            }
+            push_pending_log("ERROR: Print Screen pressed but Snipping Tool did not open after 3 attempts (ms-screenclip:, Explorer, snippingtool.exe /clip). Copy this log if it keeps happening.".into());
+        });
     }
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
         if should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst)){
@@ -2362,7 +2469,7 @@ mod tray_win {
     }
     unsafe extern "system" fn tray_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
         if m==0x0312 && w as i32==HOTKEY_ID{ // WM_HOTKEY
-            launch_new_snip();
+            launch_new_snip_logged();
             return 0;
         }
         if m==WM_SYNC_HOTKEY{
@@ -2606,7 +2713,7 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let classic = want("classic_context_menu", false);
     let start_win = want("start_with_windows", false);
     let close_tray = want("close_to_tray", false);
-    let print_screen = want("print_screen_snipping", true);
+    let print_screen = want("print_screen_snipping", false);
     let hide_arrows = want("hide_shortcut_arrows", false);
     record_intended(&[
         ("forced_shutdown", forced), ("instant_close_frozen", instant),
@@ -3527,9 +3634,16 @@ pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
     // replaced, this heals it within one poll (700 ms).
     if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         tray_win::ensure_subclass();
+        // Aggressive Print Screen: if the toggle is on but the
+        // hotkey is not registered (another app grabbed it, or
+        // registration failed at start), keep retrying.
+        if PRINT_SCREEN_SNIPPING.load(std::sync::atomic::Ordering::SeqCst)
+            && !PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) {
+            tray_win::sync_print_screen_hotkey();
+        }
     }
     let ev = TRAY_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst);
-    json_ptr(serde_json::json!({"event": match ev {1=>"open",2=>"quit",_=>""}}))
+    json_ptr(serde_json::json!({"event": match ev {1=>"open",2=>"quit",_=>""}, "log": drain_pending_log()}))
 }
 #[no_mangle]
 pub extern "C" fn uc_watch_tray(_input: *const c_char) -> *mut c_char {
@@ -3728,6 +3842,15 @@ mod tests {
         assert!(!svc_timeout_ok(None, true));
         assert!(!svc_timeout_ok(Some("junk"), false));
         assert!(!svc_timeout_ok(Some("0"), false));
+    }
+
+    #[test]
+    fn pending_log_drains_once() {
+        let _ = drain_pending_log();
+        push_pending_log("Print Screen pressed".into());
+        push_pending_log("Snipping Tool opened".into());
+        assert_eq!(drain_pending_log().len(), 2);
+        assert!(drain_pending_log().is_empty());
     }
 
     #[test]

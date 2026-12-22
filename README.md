@@ -40,9 +40,15 @@ desktop shortcuts and an uninstaller.
 
 Two new Windows Annoyances toggles. "Print Screen opens Snipping
 Tool (always a new snip)" makes Print Screen start a fresh snip
-session every time, even when Snipping Tool is already open.
-"Hide shortcut arrows" removes the arrow overlay from shortcut
-icons. Audit and Reset to defaults cover both.
+session every time, even when Snipping Tool is already open
+(off by default; every press is logged, with retries if Snipping
+Tool does not open). "Hide shortcut arrows" removes the arrow
+overlay from shortcut icons. Audit and Reset to defaults cover
+both. The whole app also got a blue theme: deep navy cards, cyan
+accent, pill switches.
+
+Patched Dec 21: Audit no longer flags a lower (stronger)
+WaitToKillServiceTimeout as weaker.
 
 ## What's new in v1.2.4
 

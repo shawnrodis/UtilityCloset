@@ -14,8 +14,8 @@
 // Window: egui was 1040x780, min 800x500 — Flutter's window size
 // is runner-controlled (see workflow notes); the layout below is
 // built for that size, scrollable, sidebar fixed at 210px.
-// Teal accent: rgb(0,128,140) = 0xFF00808C, card radius 12.
-// Theme: follows Windows light/dark (ThemeMode.system).
+// Blue theme: deep navy surfaces, cyan accent, grouped cards,
+// pill switches (mockup 2026-12-21), whole app.
 // Windows-only: no Mac port, by Shawn's standing decision.
 
 import 'dart:async';
@@ -32,7 +32,15 @@ import 'package:path/path.dart' as p;
 import 'rust_bridge.dart';
 
 const String appVersion = '1.2.5';
-const Color teal = Color(0xFF00808C);
+// Blue theme (mockup 2026-12-21): deep navy surfaces, cyan accent,
+// grouped cards, pill switches — applied across the whole app.
+const Color teal = Color(0xFF22B8E6); // accent cyan
+const Color navyBg = Color(0xFF0A101D);
+const Color navySidebar = Color(0xFF0D1526);
+const Color navyCard = Color(0xFF16233A);
+const Color navyCardBorder = Color(0xFF263A59);
+const Color navyText = Color(0xFFE8EEF7);
+const Color navyMuted = Color(0xFF9FB0C3);
 
 // Fit-to-window scaling: everything stays visible at any window
 // size, no scrolling. One uniform scale for every tab, from the
@@ -69,23 +77,91 @@ class UtilityClosetApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: teal,
+      brightness: Brightness.dark,
+    ).copyWith(
+      primary: teal,
+      surface: navyCard,
+      onSurface: navyText,
+      surfaceContainerLowest: navyBg,
+      surfaceContainerLow: navySidebar,
+      surfaceContainer: navyCard,
+      surfaceContainerHigh: const Color(0xFF1C2C47),
+      outline: navyCardBorder,
+      outlineVariant: navyCardBorder,
+    );
     return MaterialApp(
       title: 'Utility Closet',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: teal,
-          brightness: Brightness.light,
-        ),
+        colorScheme: scheme,
         useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: teal,
-          brightness: Brightness.dark,
+        scaffoldBackgroundColor: navyBg,
+        canvasColor: navyBg,
+        cardTheme: CardThemeData(
+          color: navyCard,
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: const BorderSide(color: navyCardBorder),
+          ),
         ),
-        useMaterial3: true,
+        switchTheme: SwitchThemeData(
+          thumbColor: WidgetStateProperty.resolveWith(
+              (states) => Colors.white),
+          trackColor: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.selected)
+                  ? teal
+                  : const Color(0xFF2A3A55)),
+          trackOutlineColor: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.selected)
+                  ? teal
+                  : navyCardBorder),
+        ),
+        elevatedButtonTheme: ElevatedButtonThemeData(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF1B2E4D),
+            foregroundColor: teal,
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999),
+              side: const BorderSide(color: navyCardBorder),
+            ),
+          ),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style: TextButton.styleFrom(foregroundColor: teal),
+        ),
+        dividerTheme: const DividerThemeData(color: navyCardBorder),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: navySidebar,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(color: navyCardBorder),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(color: navyCardBorder),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(color: teal),
+          ),
+        ),
+        dialogTheme: DialogThemeData(
+          backgroundColor: navyCard,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14)),
+        ),
+        progressIndicatorTheme:
+            const ProgressIndicatorThemeData(color: teal),
+        textTheme: const TextTheme(
+          bodyMedium: TextStyle(color: navyText),
+          bodySmall: TextStyle(color: navyMuted),
+        ),
       ),
-      themeMode: ThemeMode.system,
+      themeMode: ThemeMode.dark,
       home: const ClosetHome(),
     );
   }
@@ -145,7 +221,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _classicMenu = false;
   bool _startWithWindows = false;
   bool _closeToTray = false;
-  bool _printScreenSnipping = true;
+  bool _printScreenSnipping = false;
   bool _hideShortcutArrows = false;
   Timer? _trayPoll;
   Timer? _watchTimer;
@@ -219,7 +295,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _classicMenu = states['classic_context_menu'] == true;
         _startWithWindows = states['start_with_windows'] == true;
         _closeToTray = states['close_to_tray'] == true;
-        _printScreenSnipping = states['print_screen_snipping'] != false;
+        _printScreenSnipping = states['print_screen_snipping'] == true;
         _hideShortcutArrows = states['hide_shortcut_arrows'] == true;
         _backupPath = (states['backup_file_path'] ?? '').toString();
         _drives = drives;
@@ -277,6 +353,7 @@ class _ClosetHomeState extends State<ClosetHome> {
     _trayPoll = Timer.periodic(const Duration(milliseconds: 700), (_) async {
       try {
         final r = await RustBridge.trayPoll();
+        _logLines(r['log']);
         if (r['event'] == 'quit') exit(0);
         // Reopening from the tray counts as an opening: re-check
         // for updates so a patch published while hidden is noticed.
@@ -1277,7 +1354,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           _classicMenu = s['classic_context_menu'] == true;
           _startWithWindows = s['start_with_windows'] == true;
           _closeToTray = s['close_to_tray'] == true;
-          _printScreenSnipping = s['print_screen_snipping'] != false;
+          _printScreenSnipping = s['print_screen_snipping'] == true;
           _hideShortcutArrows = s['hide_shortcut_arrows'] == true;
         });
         if (beforeTray != _trayAll || beforeCopilot != _copilot || beforeClassic != _classicMenu) {
@@ -1450,7 +1527,9 @@ class _ClosetHomeState extends State<ClosetHome> {
           children: [
             Text(title,
                 style: const TextStyle(
-                    fontWeight: FontWeight.bold, color: teal)),
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                    color: teal)),
             const SizedBox(height: 8),
             ...children,
           ],
@@ -1798,37 +1877,55 @@ class _ClosetHomeState extends State<ClosetHome> {
   Widget _toggleRow(String label, bool value, String brief,
       String details, String? warning, Future<void> Function(bool) onChanged,
       {bool sub = false}) {
-    final row = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        CheckboxListTile(
-          title: Text(label),
-          value: value,
-          onChanged: (v) {
-            if (v != null) onChanged(v);
-          },
-          controlAffinity: ListTileControlAffinity.leading,
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          visualDensity: VisualDensity.compact,
-        ),
-        Text(brief),
-        ExpansionTile(
-          title: const Text('Details', style: TextStyle(fontSize: 13)),
-          tilePadding: EdgeInsets.zero,
-          childrenPadding: const EdgeInsets.only(bottom: 8),
-          dense: true,
-          expandedCrossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(details),
-            if (warning != null) ...[
-              const SizedBox(height: 4),
-              Text(warning),
+    final row = Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+      decoration: BoxDecoration(
+        color: navySidebar,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: navyCardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(label,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w600, color: navyText)),
+              ),
+              Switch(
+                value: value,
+                onChanged: onChanged,
+              ),
             ],
-          ],
-        ),
-        const SizedBox(height: 6),
-      ],
+          ),
+          Text(brief,
+              style: const TextStyle(fontSize: 13, color: navyMuted)),
+          const Divider(height: 16),
+          ExpansionTile(
+            title: const Text('Details',
+                style: TextStyle(fontSize: 13, color: navyText)),
+            iconColor: navyMuted,
+            collapsedIconColor: navyMuted,
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: const EdgeInsets.only(bottom: 8),
+            dense: true,
+            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(details,
+                  style: const TextStyle(color: navyMuted)),
+              if (warning != null) ...[
+                const SizedBox(height: 4),
+                Text(warning,
+                    style: const TextStyle(color: navyMuted)),
+              ],
+            ],
+          ),
+        ],
+      ),
     );
     // Sub-checks sit indented under their parent toggle.
     return sub
@@ -1933,7 +2030,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Print Screen opens Snipping Tool (always a new snip)',
         _printScreenSnipping,
         'Print Screen starts a new snip session every time, even if Snipping Tool is already open.',
-        'Sets Windows\' own Print Screen snipping setting, and while Utility Closet is resident it also registers a Print Screen hotkey that launches a fresh snip session — so pressing Print Screen again while Snipping Tool is already open starts a new snip instead of just focusing the existing window. Alt+Print Screen (active window) and Win+Print Screen (save to Pictures) are untouched.',
+        'Sets Windows\' own Print Screen snipping setting, and while Utility Closet is resident it also registers a Print Screen hotkey that launches a fresh snip session — so pressing Print Screen again while Snipping Tool is already open starts a new snip instead of just focusing the existing window. Alt+Print Screen (active window) and Win+Print Screen (save to Pictures) are untouched. Every press is written to the Log, including whether Snipping Tool actually opened; if it does not, Utility Closet retries other launch methods automatically. Off by default.',
         'Note: the always-a-new-snip part needs Utility Closet running (tray). Without it, Windows\' setting still opens Snipping Tool, just with Windows\' usual behaviour. Turning this off restores Print Screen copying the screen to the clipboard.',
         _togglePrintScreenSnipping,
       ),
@@ -2041,8 +2138,9 @@ class _ClosetHomeState extends State<ClosetHome> {
               child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(
+          Container(
             width: (logicalWidth * 0.2).clamp(200.0, 320.0),
+            color: navySidebar,
             child: CustomScrollView(
               slivers: [
                 SliverFillRemaining(
@@ -2067,7 +2165,8 @@ class _ClosetHomeState extends State<ClosetHome> {
                     return ListTile(
                       title: Text(navLabels[i]),
                       selected: i == navIndex,
-                      selectedTileColor: teal.withOpacity(0.15),
+                      selectedTileColor: const Color(0xFF0E4A5E),
+                      selectedColor: Colors.white,
                       onTap: () =>
                           setState(() => _nav = Nav.values[i]),
                     );

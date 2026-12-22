@@ -127,7 +127,7 @@ void main() {
     });
   }
 
-  testWidgets('checkbox and details clickable when scaled down',
+  testWidgets('switch and details clickable when scaled down',
       (tester) async {
     await pumpAt(tester, const Size(800, 500));
     await goToTab(tester, 'Windows Annoyances');
@@ -138,8 +138,8 @@ void main() {
     await tester.tap(find.text('Details').first);
     await tester.pumpAndSettle();
     expect(find.textContaining('Changes what Windows'), findsNothing);
-    // Checkbox toggle reaches its handler.
-    await tester.tap(find.byType(Checkbox).first);
+    // Switch toggle reaches its handler.
+    await tester.tap(find.byType(Switch).first);
     await tester.pump();
     expect(find.text('Force shutdown: applying…'), findsOneWidget);
     await expectFailureDialog(tester, 'Force shutdown failed');
@@ -166,7 +166,7 @@ void main() {
       (tester) async {
     await pumpAt(tester, const Size(2560, 1440));
     await goToTab(tester, 'Windows Annoyances');
-    final boxes = find.byType(Checkbox);
+    final boxes = find.byType(Switch);
     expect(boxes, findsNWidgets(10));
     final first = tester.getRect(boxes.at(0));
     final tray = tester.getRect(boxes.at(3));
