@@ -633,7 +633,34 @@ fn is_classic_context_menu() -> bool {
     }
 }
 
+/// Fresh installs (no config yet) default Start with Windows and
+/// Close minimizes to tray ON. A recorded choice always wins; an
+/// existing config without the key seeds from the actual state, so
+/// upgrading never flips a choice made before recording existed.
+fn tray_default(recorded: Option<bool>, config_exists: bool, actual: bool) -> bool {
+    recorded.unwrap_or(if config_exists { actual } else { true })
+}
+
+#[cfg(windows)]
+fn seed_tray_defaults() {
+    let recorded = intended_states();
+    if recorded.contains_key("start_with_windows") && recorded.contains_key("close_to_tray") {
+        return;
+    }
+    let config_exists = config_path().exists();
+    let start = tray_default(recorded.get("start_with_windows").copied(), config_exists, is_start_with_windows());
+    let close = tray_default(recorded.get("close_to_tray").copied(), config_exists, false);
+    if start && !is_start_with_windows() {
+        let _ = apply_start_with_windows(true);
+    }
+    apply_close_to_tray(close);
+    record_intended(&[("start_with_windows", start), ("close_to_tray", close)]);
+}
+#[cfg(not(windows))]
+fn seed_tray_defaults() {}
+
 fn get_states_value() -> serde_json::Value {
+    seed_tray_defaults();
     serde_json::json!({
         "forced_shutdown": is_forced_shutdown(),
         "instant_close_frozen": is_instant_close_frozen(),
@@ -643,7 +670,7 @@ fn get_states_value() -> serde_json::Value {
         "copilot_app_installed": is_copilot_app_installed(),
         "classic_context_menu": is_classic_context_menu(),
         "start_with_windows": is_start_with_windows(),
-        "close_to_tray": intended_states().get("close_to_tray").copied().unwrap_or(false),
+        "close_to_tray": intended_states().get("close_to_tray").copied().unwrap_or(true),
         "print_screen_snipping": print_screen_snipping_intended(),
         "hide_shortcut_arrows": is_hide_shortcut_arrows(),
         "tray_active": TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
@@ -2765,8 +2792,8 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let tray = want("show_all_tray_icons", false);
     let copilot = want("copilot_enabled", true);
     let classic = want("classic_context_menu", false);
-    let start_win = want("start_with_windows", false);
-    let close_tray = want("close_to_tray", false);
+    let start_win = want("start_with_windows", true);
+    let close_tray = want("close_to_tray", true);
     let print_screen = want("print_screen_snipping", false);
     let hide_arrows = want("hide_shortcut_arrows", false);
     record_intended(&[
@@ -4140,6 +4167,15 @@ mod tests {
         assert!(!should_hide_on_close(0x0112, 0xF020, true, true)); // SC_MINIMIZE
         assert!(!should_hide_on_close(0x0010, 0, false, true));
         assert!(!should_hide_on_close(0x0010, 0, true, false));
+    }
+
+    #[test]
+    fn tray_defaults_on_fresh_install_only() {
+        assert!(tray_default(None, false, false));
+        assert!(!tray_default(Some(false), false, true));
+        assert!(tray_default(Some(true), true, false));
+        assert!(!tray_default(None, true, false));
+        assert!(tray_default(None, true, true));
     }
 
     #[test]

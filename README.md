@@ -53,7 +53,9 @@ overlay from shortcut icons. Audit and Reset to defaults cover
 both. The whole app also got a blue theme: deep navy cards, cyan
 accent, pill switches.
 
-Patched Dec 21: Print Screen presses are caught with a
+Patched Dec 21: Start with Windows (minimized to tray) and
+Close minimizes to tray are on by default for fresh installs;
+existing choices are kept. Print Screen presses are caught with a
 keyboard hook so every press is logged and starts a new snip
 even when Utility Closet is focused; Log page follows new
 lines live; repair button hierarchy made consistent.
