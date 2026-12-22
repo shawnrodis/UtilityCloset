@@ -35,10 +35,10 @@ const String appVersion = '1.2.5';
 // Blue theme (mockup 2026-12-21): deep navy surfaces, cyan accent,
 // grouped cards, pill switches — applied across the whole app.
 const Color teal = Color(0xFF22B8E6); // accent cyan
-const Color navyBg = Color(0xFF0A101D);
-const Color navySidebar = Color(0xFF0D1526);
-const Color navyCard = Color(0xFF16233A);
-const Color navyCardBorder = Color(0xFF263A59);
+const Color navyBg = Color(0xFF08111F);
+const Color navySidebar = Color(0xFF0A1626);
+const Color navyCard = Color(0xFF12233D);
+const Color navyCardBorder = Color(0xFF1E3A5F);
 const Color navyText = Color(0xFFE8EEF7);
 const Color navyMuted = Color(0xFF9FB0C3);
 
@@ -87,7 +87,7 @@ class UtilityClosetApp extends StatelessWidget {
       surfaceContainerLowest: navyBg,
       surfaceContainerLow: navySidebar,
       surfaceContainer: navyCard,
-      surfaceContainerHigh: const Color(0xFF1C2C47),
+      surfaceContainerHigh: const Color(0xFF18304F),
       outline: navyCardBorder,
       outlineVariant: navyCardBorder,
     );
@@ -112,7 +112,7 @@ class UtilityClosetApp extends StatelessWidget {
           trackColor: WidgetStateProperty.resolveWith((states) =>
               states.contains(WidgetState.selected)
                   ? teal
-                  : const Color(0xFF2A3A55)),
+                  : const Color(0xFF243A57)),
           trackOutlineColor: WidgetStateProperty.resolveWith((states) =>
               states.contains(WidgetState.selected)
                   ? teal
@@ -120,7 +120,7 @@ class UtilityClosetApp extends StatelessWidget {
         ),
         elevatedButtonTheme: ElevatedButtonThemeData(
           style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF1B2E4D),
+            backgroundColor: const Color(0xFF14304F),
             foregroundColor: teal,
             elevation: 0,
             shape: RoundedRectangleBorder(
@@ -2165,7 +2165,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                     return ListTile(
                       title: Text(navLabels[i]),
                       selected: i == navIndex,
-                      selectedTileColor: const Color(0xFF0E4A5E),
+                      selectedTileColor: const Color(0xFF0B4A66),
                       selectedColor: Colors.white,
                       onTap: () =>
                           setState(() => _nav = Nav.values[i]),
