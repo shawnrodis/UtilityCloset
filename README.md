@@ -24,17 +24,23 @@ desktop shortcuts and an uninstaller.
 
 ## Screenshots
 
-<p align="center">
-  <img src="assets/screenshot-overview.png" alt="Overview: network drives, printers, backup, and Windows annoyances at a glance" width="640">
-</p>
-
-<p align="center">
-  <img src="assets/screenshot-repairs.png" alt="Repairs: System File Checker, DISM image repair, display cache, and icon cache" width="640">
-</p>
-
-<p align="center">
-  <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
-</p>
+<table>
+<tr>
+<td><img src="assets/screenshot-overview.png" alt="Overview"></td>
+<td><img src="assets/screenshot-network-drives.png" alt="Network Drives & Locations"></td>
+</tr>
+<tr>
+<td><img src="assets/screenshot-printers.png" alt="Printers"></td>
+<td><img src="assets/screenshot-backup-restore.png" alt="Backup & Restore"></td>
+</tr>
+<tr>
+<td><img src="assets/screenshot-repairs.png" alt="Repairs"></td>
+<td><img src="assets/screenshot-annoyances.png" alt="Windows Annoyances"></td>
+</tr>
+<tr>
+<td colspan="2"><img src="assets/screenshot-log.png" alt="Log"></td>
+</tr>
+</table>
 
 ## What's new in v1.2.5
 
