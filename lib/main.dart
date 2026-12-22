@@ -1885,7 +1885,9 @@ class _ClosetHomeState extends State<ClosetHome> {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: navyCardBorder),
       ),
-      child: Column(
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
@@ -1925,6 +1927,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             ],
           ),
         ],
+        ),
       ),
     );
     // Sub-checks sit indented under their parent toggle.

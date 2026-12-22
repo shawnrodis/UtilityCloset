@@ -174,8 +174,13 @@ void main() {
     // Second column starts to the right, near the top again.
     expect(tray.left, greaterThan(first.left + 300));
     expect(tray.top, lessThan(first.top + 120));
-    // Start-with-Windows is an indented sub-check under tray icons.
-    expect(startSub.left, greaterThan(tray.left + 20));
+    // Start-with-Windows is an indented sub-card under tray icons
+    // (switches are right-aligned, so check the label indent).
+    final trayLabel =
+        tester.getRect(find.text('Always show all taskbar tray icons'));
+    final startLabel =
+        tester.getRect(find.text('Start with Windows (minimized to tray)'));
+    expect(startLabel.left, greaterThan(trayLabel.left + 20));
     expect(startSub.top, greaterThan(tray.top));
     final audit = tester.getCenter(find.text('Audit — still in effect?'));
     expect(audit.dy, lessThan(1440 * 0.9));
