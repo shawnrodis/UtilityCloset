@@ -167,7 +167,7 @@ void main() {
     await pumpAt(tester, const Size(2560, 1440));
     await goToTab(tester, 'Windows Annoyances');
     final boxes = find.byType(Checkbox);
-    expect(boxes, findsNWidgets(8));
+    expect(boxes, findsNWidgets(10));
     final first = tester.getRect(boxes.at(0));
     final tray = tester.getRect(boxes.at(3));
     final startSub = tester.getRect(boxes.at(4));
