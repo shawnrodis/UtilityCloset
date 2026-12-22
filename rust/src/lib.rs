@@ -2549,6 +2549,23 @@ fn check(name: &str, ok: bool, detail: String) -> AuditCheck {
     (name.to_string(), ok, detail)
 }
 
+/// WaitToKillServiceTimeout audit: lower is stronger (services are
+/// killed sooner), so a value below the expected one is not drift —
+/// e.g. 1000 left over from Instantly-close being on previously must
+/// not flag WEAKER when the toggle is now off (expected 5000).
+/// Missing means the Windows default, 5000.
+fn svc_timeout_ok(actual: Option<&str>, instant: bool) -> bool {
+    let expected: u32 = if instant { 1000 } else { 5000 };
+    let ms = match actual {
+        None => 5000,
+        Some(v) => match v.trim().parse::<u32>() {
+            Ok(ms) => ms,
+            Err(_) => return false,
+        },
+    };
+    ms > 0 && ms <= expected
+}
+
 /// Pure audit verdict for one toggle from its detailed checks.
 fn audit_item(id: &str, name: &str, intended: bool, actual: bool, checks: Vec<AuditCheck>) -> serde_json::Value {
     let ok = checks.iter().all(|(_, c, _)| *c);
@@ -2622,8 +2639,8 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let exp_svc = if instant { "1000" } else { "5000" };
     let instant_item = audit_item("instant_close_frozen", "Instantly close frozen apps", instant, is_instant_close_frozen(), vec![
         desktop_check("HungAppTimeout", exp_hung),
-        check("WaitToKillServiceTimeout", svc.as_deref() == Some(exp_svc),
-            format!("WaitToKillServiceTimeout = {} (expected {exp_svc})", svc.as_deref().unwrap_or("missing"))),
+        check("WaitToKillServiceTimeout", svc_timeout_ok(svc.as_deref(), instant),
+            format!("WaitToKillServiceTimeout = {} (expected {exp_svc} or lower — lower kills services sooner)", svc.as_deref().unwrap_or("missing (Windows default 5000)"))),
     ]);
 
     let welcome_values = [
@@ -3694,6 +3711,23 @@ mod tests {
         assert_eq!(weaker["status"], "weaker");
         assert_eq!(pass["status"], "pass");
         assert_eq!(drift["intended"], true);
+    }
+
+    #[test]
+    fn svc_timeout_lower_is_stronger_not_weaker() {
+        // Regression: 1000 left over from instant-close previously
+        // being on flagged WEAKER when intended off (expected 5000).
+        assert!(svc_timeout_ok(Some("1000"), false));
+        assert!(svc_timeout_ok(Some("5000"), false));
+        assert!(!svc_timeout_ok(Some("20000"), false));
+        assert!(svc_timeout_ok(Some("1000"), true));
+        assert!(svc_timeout_ok(Some("500"), true));
+        assert!(!svc_timeout_ok(Some("5000"), true));
+        // Missing = Windows default 5000.
+        assert!(svc_timeout_ok(None, false));
+        assert!(!svc_timeout_ok(None, true));
+        assert!(!svc_timeout_ok(Some("junk"), false));
+        assert!(!svc_timeout_ok(Some("0"), false));
     }
 
     #[test]
