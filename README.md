@@ -47,8 +47,9 @@ overlay from shortcut icons. Audit and Reset to defaults cover
 both. The whole app also got a blue theme: deep navy cards, cyan
 accent, pill switches.
 
-Patched Dec 21: Audit no longer flags a lower (stronger)
-WaitToKillServiceTimeout as weaker.
+Patched Dec 21: blue theme polished — sidebar icons, aligned
+toggle grid, clearer button hierarchy. Audit no longer flags a
+lower (stronger) WaitToKillServiceTimeout as weaker.
 
 ## What's new in v1.2.4
 

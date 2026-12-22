@@ -171,16 +171,17 @@ void main() {
     final first = tester.getRect(boxes.at(0));
     final tray = tester.getRect(boxes.at(3));
     final startSub = tester.getRect(boxes.at(4));
+    final copilot = tester.getRect(boxes.at(6));
     // Second column starts to the right, near the top again.
-    expect(tray.left, greaterThan(first.left + 300));
-    expect(tray.top, lessThan(first.top + 120));
-    // Start-with-Windows is an indented sub-card under tray icons
-    // (switches are right-aligned, so check the label indent).
+    expect(copilot.left, greaterThan(first.left + 300));
+    expect(copilot.top, lessThan(first.top + 120));
+    // Sub-cards stay aligned with the column grid (no indent
+    // offset); labels line up with the toggle above them.
     final trayLabel =
         tester.getRect(find.text('Always show all taskbar tray icons'));
     final startLabel =
         tester.getRect(find.text('Start with Windows (minimized to tray)'));
-    expect(startLabel.left, greaterThan(trayLabel.left + 20));
+    expect((startLabel.left - trayLabel.left).abs(), lessThan(8));
     expect(startSub.top, greaterThan(tray.top));
     final audit = tester.getCenter(find.text('Audit — still in effect?'));
     expect(audit.dy, lessThan(1440 * 0.9));

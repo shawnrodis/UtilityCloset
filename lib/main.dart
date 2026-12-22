@@ -121,13 +121,31 @@ class UtilityClosetApp extends StatelessWidget {
         elevatedButtonTheme: ElevatedButtonThemeData(
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF14304F),
-            foregroundColor: teal,
+            foregroundColor: const Color(0xFF7FD4F2),
             elevation: 0,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(999),
               side: const BorderSide(color: navyCardBorder),
             ),
           ),
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF0E7FB8),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999)),
+          ),
+        ),
+        listTileTheme: const ListTileThemeData(
+          dense: true,
+          visualDensity: VisualDensity(horizontal: 0, vertical: -2),
+          contentPadding: EdgeInsets.symmetric(horizontal: 12),
+          titleTextStyle: TextStyle(fontSize: 13.5, color: navyText),
         ),
         textButtonTheme: TextButtonThemeData(
           style: TextButton.styleFrom(foregroundColor: teal),
@@ -157,8 +175,8 @@ class UtilityClosetApp extends StatelessWidget {
         progressIndicatorTheme:
             const ProgressIndicatorThemeData(color: teal),
         textTheme: const TextTheme(
-          bodyMedium: TextStyle(color: navyText),
-          bodySmall: TextStyle(color: navyMuted),
+          bodyMedium: TextStyle(color: navyText, fontSize: 14, height: 1.4),
+          bodySmall: TextStyle(color: navyMuted, fontSize: 12.5, height: 1.4),
         ),
       ),
       themeMode: ThemeMode.dark,
@@ -188,6 +206,16 @@ class DriveRowData {
 }
 
 enum Nav { overview, drives, printers, backup, repairs, annoyances, log }
+
+const navIcons = [
+  Icons.dashboard_outlined,
+  Icons.storage_outlined,
+  Icons.print_outlined,
+  Icons.backup_outlined,
+  Icons.build_outlined,
+  Icons.tune_outlined,
+  Icons.receipt_long_outlined,
+];
 
 const navLabels = [
   'Overview',
@@ -1519,18 +1547,30 @@ class _ClosetHomeState extends State<ClosetHome> {
     return SizedBox(
       width: double.infinity,
       child: Card(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: navyCardBorder)),
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(title,
-                style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    color: teal)),
-            const SizedBox(height: 8),
+            Row(children: [
+              Container(
+                  width: 3,
+                  height: 16,
+                  decoration: BoxDecoration(
+                      color: teal, borderRadius: BorderRadius.circular(2))),
+              const SizedBox(width: 8),
+              Text(title,
+                  style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.2,
+                      color: navyText)),
+            ]),
+            const SizedBox(height: 10),
             ...children,
           ],
         ),
@@ -1550,7 +1590,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: left)),
-        const SizedBox(width: 12),
+        const SizedBox(width: 16),
         Expanded(
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1566,22 +1606,25 @@ class _ClosetHomeState extends State<ClosetHome> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text('Overview',
-            style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 2),
         const Text(
             'Everything at a glance — pick a section on the left for the full controls.'),
-        const SizedBox(height: 8),
+        const SizedBox(height: 14),
         _twoCol([
           _card('Network Drives & Locations', [
             Text('$configured drive(s)/location(s) in the app list, including ones this PC already had.'),
-            ElevatedButton(
+            const SizedBox(height: 10),
+            FilledButton(
                 onPressed: () => setState(() => _nav = Nav.drives),
                 child: const Text('Open Network Drives & Locations')),
           ]),
           const SizedBox(height: 12),
           _card('Backup & Restore', [
             Text('Backups live in $_backupPath'),
+            const SizedBox(height: 10),
             Wrap(spacing: 8, runSpacing: 8, children: [
-              ElevatedButton(
+              FilledButton(
                   onPressed: _exportBackup, child: const Text('Export Backup')),
               ElevatedButton(
                   onPressed: () => setState(() => _nav = Nav.backup),
@@ -1591,6 +1634,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         ], [
           _card('Printers', [
             Text('${_printers.length} printer(s) installed (loaded on launch; Refresh List re-scans).'),
+            const SizedBox(height: 10),
             Wrap(spacing: 8, runSpacing: 8, children: [
               ElevatedButton(
                   onPressed: _refreshPrinters, child: const Text('Refresh List')),
@@ -1603,7 +1647,8 @@ class _ClosetHomeState extends State<ClosetHome> {
           _card('Windows Annoyances', [
             Text(
                 'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'} · Print Screen snipping ${_printScreenSnipping ? 'on' : 'off'} · Shortcut arrows ${_hideShortcutArrows ? 'hidden' : 'shown'}'),
-            ElevatedButton(
+            const SizedBox(height: 10),
+            FilledButton(
                 onPressed: () => setState(() => _nav = Nav.annoyances),
                 child: const Text('Open Windows Annoyances')),
           ]),
@@ -1623,6 +1668,9 @@ class _ClosetHomeState extends State<ClosetHome> {
             children: [
               DropdownButton<String>(
                 value: row.kind,
+                underline: const SizedBox.shrink(),
+                dropdownColor: navyCard,
+                style: const TextStyle(color: navyText, fontSize: 14),
                 items: const [
                   DropdownMenuItem(value: 'drive', child: Text('Drive')),
                   DropdownMenuItem(value: 'location', child: Text('Location')),
@@ -1651,8 +1699,10 @@ class _ClosetHomeState extends State<ClosetHome> {
                 ),
               ),
               const SizedBox(width: 6),
-              ElevatedButton(
+              TextButton(
                   onPressed: () => setState(() => _drives.removeAt(i)),
+                  style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFF0A3A3)),
                   child: const Text('Remove')),
             ],
           ),
@@ -1668,7 +1718,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             },
             child: const Text('Add Drive')),
         const SizedBox(width: 8),
-        ElevatedButton(onPressed: _mapDrives, child: const Text('Map Drives')),
+        FilledButton(onPressed: _mapDrives, child: const Text('Map Drives')),
         const SizedBox(width: 8),
         ElevatedButton(onPressed: _disconnect, child: const Text('Disconnect')),
         const SizedBox(width: 8),
@@ -1699,8 +1749,10 @@ class _ClosetHomeState extends State<ClosetHome> {
               ),
             ),
             const SizedBox(width: 6),
-            ElevatedButton(
+            TextButton(
                 onPressed: () => setState(() => _printerRows.removeAt(i)),
+                style: TextButton.styleFrom(
+                    foregroundColor: const Color(0xFFF0A3A3)),
                 child: const Text('Remove')),
           ]),
         );
@@ -1714,7 +1766,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             },
             child: const Text('Add Printer')),
         const SizedBox(width: 8),
-        ElevatedButton(
+        FilledButton(
             onPressed: _addPrinters, child: const Text('Add Printers')),
         const SizedBox(width: 8),
         ElevatedButton(
@@ -1734,10 +1786,25 @@ class _ClosetHomeState extends State<ClosetHome> {
               .clamp(180.0, 4000.0),
           child: ListView.builder(
             itemCount: _printers.length,
-            itemBuilder: (ctx, i) => ListTile(
-              title: Text(_printers[i]),
-              selected: _selectedPrinter == i,
-              onTap: () => setState(() => _selectedPrinter = i),
+            itemBuilder: (ctx, i) => Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Material(
+                color: _selectedPrinter == i
+                    ? const Color(0xFF0B4A66)
+                    : navySidebar,
+                borderRadius: BorderRadius.circular(10),
+                child: ListTile(
+                  leading: Icon(Icons.print_outlined,
+                      size: 18,
+                      color: _selectedPrinter == i ? teal : navyMuted),
+                  title: Text(_printers[i]),
+                  selected: _selectedPrinter == i,
+                  selectedColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10)),
+                  onTap: () => setState(() => _selectedPrinter = i),
+                ),
+              ),
             ),
           ),
         ),
@@ -1790,7 +1857,7 @@ class _ClosetHomeState extends State<ClosetHome> {
     ], [
       _card('Monitor Layout', [
         Wrap(spacing: 8, runSpacing: 8, children: [
-          ElevatedButton(
+          FilledButton(
               onPressed: _detectMonitors,
               child: const Text('Detect Monitors')),
           ElevatedButton(
@@ -1815,7 +1882,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   Widget _pageRepairs() {
     return _twoCol([
       _card('System File Checker', [
-        ElevatedButton(onPressed: _runSfc, child: const Text('Run SFC Scan')),
+        FilledButton(onPressed: _runSfc, child: const Text('Run SFC Scan')),
         const Text(
             'Scans and repairs protected Windows system files (sfc /scannow). Runs in its own window — takes 10-20 minutes.'),
       ]),
@@ -1879,7 +1946,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       {bool sub = false}) {
     final row = Container(
       margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+      padding: const EdgeInsets.fromLTRB(14, 10, 10, 2),
       decoration: BoxDecoration(
         color: navySidebar,
         borderRadius: BorderRadius.circular(14),
@@ -1894,9 +1961,14 @@ class _ClosetHomeState extends State<ClosetHome> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: Text(label,
-                    style: const TextStyle(
-                        fontWeight: FontWeight.w600, color: navyText)),
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4, right: 8),
+                  child: Text(label,
+                      style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: navyText)),
+                ),
               ),
               Switch(
                 value: value,
@@ -1905,8 +1977,8 @@ class _ClosetHomeState extends State<ClosetHome> {
             ],
           ),
           Text(brief,
-              style: const TextStyle(fontSize: 13, color: navyMuted)),
-          const Divider(height: 16),
+              style: const TextStyle(fontSize: 12.5, height: 1.35, color: navyMuted)),
+          const Divider(height: 14),
           ExpansionTile(
             title: const Text('Details',
                 style: TextStyle(fontSize: 13, color: navyText)),
@@ -1930,10 +2002,23 @@ class _ClosetHomeState extends State<ClosetHome> {
         ),
       ),
     );
-    // Sub-checks sit indented under their parent toggle.
-    return sub
-        ? Padding(padding: const EdgeInsets.only(left: 36), child: row)
-        : row;
+    // Sub-checks stay aligned with the column grid (the old
+    // 36px indent offset the whole right column); a cyan edge
+    // marks them as belonging to the toggle above instead.
+    if (!sub) return row;
+    return Stack(children: [
+      row,
+      Positioned(
+        left: 0,
+        top: 10,
+        bottom: 20,
+        child: Container(
+          width: 3,
+          decoration: BoxDecoration(
+              color: teal, borderRadius: BorderRadius.circular(2)),
+        ),
+      ),
+    ]);
   }
   Widget _pageAnnoyances() {
     return _card('Windows Annoyances', [
@@ -1962,31 +2047,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Note: Microsoft can reintroduce new prompts in major updates, so this suppresses the current screen rather than guaranteeing it never returns in any future form.',
         _toggleWelcome,
       ),
-      Wrap(spacing: 8, runSpacing: 8, children: [
-        ElevatedButton(
-            onPressed: () => _audit(),
-            child: const Text('Audit — still in effect?')),
-        ElevatedButton(
-            onPressed: _resetDefaults, child: const Text('Reset to defaults')),
-      ]),
-      const Padding(
-        padding: EdgeInsets.only(top: 6, bottom: 6),
-        child: Text(
-            'Audit checks every toggle above against the actual registry/system values (Windows updates can quietly reset them) and offers to reapply anything that drifted.',
-            style: TextStyle(fontSize: 12)),
-      ),
-      const ExpansionTile(
-        title: Text('About Reset to defaults', style: TextStyle(fontSize: 13)),
-        tilePadding: EdgeInsets.zero,
-        childrenPadding: EdgeInsets.only(bottom: 8),
-        dense: true,
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back), Print Screen snipping OFF, and shortcut arrows shown. This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
-        ],
-      ),
-      ], [
       _toggleRow(
         'Always show all taskbar tray icons',
         _trayAll,
@@ -2013,6 +2073,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _toggleCloseToTray,
         sub: true,
       ),
+      ], [
       _toggleRow(
         'Microsoft Copilot in Windows',
         _copilot,
@@ -2045,13 +2106,37 @@ class _ClosetHomeState extends State<ClosetHome> {
         null,
         _toggleHideShortcutArrows,
       ),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        FilledButton(
+            onPressed: () => _audit(),
+            child: const Text('Audit — still in effect?')),
+        ElevatedButton(
+            onPressed: _resetDefaults, child: const Text('Reset to defaults')),
+      ]),
+      const Padding(
+        padding: EdgeInsets.only(top: 6, bottom: 6),
+        child: Text(
+            'Audit checks every toggle above against the actual registry/system values (Windows updates can quietly reset them) and offers to reapply anything that drifted.',
+            style: TextStyle(fontSize: 12)),
+      ),
+      const ExpansionTile(
+        title: Text('About Reset to defaults', style: TextStyle(fontSize: 13)),
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: EdgeInsets.only(bottom: 8),
+        dense: true,
+        expandedCrossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back), Print Screen snipping OFF, and shortcut arrows shown. This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
+        ],
+      ),
       ]),
     ]);
   }
 
   Widget _pageLog() {
     return _card('Log', [
-      ElevatedButton(
+      FilledButton(
           onPressed: () async {
             await Clipboard.setData(ClipboardData(text: _log));
             _logLine('Log copied to clipboard.');
@@ -2065,7 +2150,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             .clamp(200.0, 4000.0),
         child: SingleChildScrollView(
           child: SelectableText(_log,
-              style: const TextStyle(fontFamily: 'monospace')),
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5, height: 1.45)),
         ),
       ),
     ]);
@@ -2142,7 +2227,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            width: (logicalWidth * 0.2).clamp(200.0, 320.0),
+            width: (logicalWidth * 0.2).clamp(200.0, 260.0),
             child: Material(
               color: navySidebar,
               child: CustomScrollView(
@@ -2153,32 +2238,54 @@ class _ClosetHomeState extends State<ClosetHome> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   const Padding(
-                    padding: EdgeInsets.all(12),
+                    padding: EdgeInsets.fromLTRB(16, 16, 16, 10),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('Utility Closet',
                             style: TextStyle(
-                                fontSize: 24, fontWeight: FontWeight.bold)),
-                        Text('v$appVersion'),
+                                fontSize: 20, fontWeight: FontWeight.w700)),
+                        SizedBox(height: 2),
+                        Text('v$appVersion',
+                            style: TextStyle(
+                                fontSize: 12, color: navyMuted)),
                       ],
                     ),
                   ),
-                  const Divider(),
                   ...List.generate(navLabels.length, (i) {
-                    return ListTile(
-                      title: Text(navLabels[i]),
-                      selected: i == navIndex,
-                      selectedTileColor: const Color(0xFF0B4A66),
-                      selectedColor: Colors.white,
-                      onTap: () =>
-                          setState(() => _nav = Nav.values[i]),
+                    final selected = i == navIndex;
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 1, 8, 1),
+                      child: ListTile(
+                        leading: Icon(navIcons[i],
+                            size: 19,
+                            color: selected ? teal : navyMuted),
+                        horizontalTitleGap: 10,
+                        minLeadingWidth: 20,
+                        title: Text(navLabels[i],
+                            style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color:
+                                    selected ? Colors.white : navyText)),
+                        selected: selected,
+                        selectedTileColor: const Color(0xFF0B4A66),
+                        selectedColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10)),
+                        onTap: () =>
+                            setState(() => _nav = Nav.values[i]),
+                      ),
                     );
                   }),
-                  const Divider(),
+                  const SizedBox(height: 10),
+                  const Divider(height: 1),
+                  const SizedBox(height: 12),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: ElevatedButton(
+                    child: FilledButton(
                         onPressed: _updateDownloading
                             ? null
                             : () => _checkUpdates(silent: false),
