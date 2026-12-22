@@ -47,7 +47,9 @@ overlay from shortcut icons. Audit and Reset to defaults cover
 both. The whole app also got a blue theme: deep navy cards, cyan
 accent, pill switches.
 
-Patched Dec 21: blue theme polished — sidebar icons, aligned
+Patched Dec 21: theme made blacker — near-black background and
+sidebar, charcoal-navy cards, blue accents kept. Earlier that
+day the blue theme was polished — sidebar icons, aligned
 toggle grid, clearer button hierarchy. Audit no longer flags a
 lower (stronger) WaitToKillServiceTimeout as weaker.
 

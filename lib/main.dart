@@ -14,7 +14,8 @@
 // Window: egui was 1040x780, min 800x500 — Flutter's window size
 // is runner-controlled (see workflow notes); the layout below is
 // built for that size, scrollable, sidebar fixed at 210px.
-// Blue theme: deep navy surfaces, cyan accent, grouped cards,
+// Blacker blue theme: near-black surfaces, charcoal-navy cards,
+// cyan accent, grouped cards,
 // pill switches (mockup 2026-12-21), whole app.
 // Windows-only: no Mac port, by Shawn's standing decision.
 
@@ -32,13 +33,14 @@ import 'package:path/path.dart' as p;
 import 'rust_bridge.dart';
 
 const String appVersion = '1.2.5';
-// Blue theme (mockup 2026-12-21): deep navy surfaces, cyan accent,
+// Blacker blue theme (mockup 2026-12-21): OLED near-black
+// background/sidebar, charcoal-navy cards a step lighter, cyan accent,
 // grouped cards, pill switches — applied across the whole app.
 const Color teal = Color(0xFF22B8E6); // accent cyan
-const Color navyBg = Color(0xFF08111F);
-const Color navySidebar = Color(0xFF0A1626);
-const Color navyCard = Color(0xFF12233D);
-const Color navyCardBorder = Color(0xFF1E3A5F);
+const Color navyBg = Color(0xFF020407);
+const Color navySidebar = Color(0xFF04080E);
+const Color navyCard = Color(0xFF0B1726);
+const Color navyCardBorder = Color(0xFF1B304A);
 const Color navyText = Color(0xFFE8EEF7);
 const Color navyMuted = Color(0xFF9FB0C3);
 
@@ -87,7 +89,7 @@ class UtilityClosetApp extends StatelessWidget {
       surfaceContainerLowest: navyBg,
       surfaceContainerLow: navySidebar,
       surfaceContainer: navyCard,
-      surfaceContainerHigh: const Color(0xFF18304F),
+      surfaceContainerHigh: const Color(0xFF132A42),
       outline: navyCardBorder,
       outlineVariant: navyCardBorder,
     );
@@ -112,7 +114,7 @@ class UtilityClosetApp extends StatelessWidget {
           trackColor: WidgetStateProperty.resolveWith((states) =>
               states.contains(WidgetState.selected)
                   ? teal
-                  : const Color(0xFF243A57)),
+                  : const Color(0xFF1C2E44)),
           trackOutlineColor: WidgetStateProperty.resolveWith((states) =>
               states.contains(WidgetState.selected)
                   ? teal
@@ -120,7 +122,7 @@ class UtilityClosetApp extends StatelessWidget {
         ),
         elevatedButtonTheme: ElevatedButtonThemeData(
           style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF14304F),
+            backgroundColor: const Color(0xFF10273D),
             foregroundColor: const Color(0xFF7FD4F2),
             elevation: 0,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -1790,7 +1792,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               padding: const EdgeInsets.only(bottom: 4),
               child: Material(
                 color: _selectedPrinter == i
-                    ? const Color(0xFF0B4A66)
+                    ? const Color(0xFF083E57)
                     : navySidebar,
                 borderRadius: BorderRadius.circular(10),
                 child: ListTile(
@@ -2271,7 +2273,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                                 color:
                                     selected ? Colors.white : navyText)),
                         selected: selected,
-                        selectedTileColor: const Color(0xFF0B4A66),
+                        selectedTileColor: const Color(0xFF083E57),
                         selectedColor: Colors.white,
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10)),
