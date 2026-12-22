@@ -31,7 +31,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.2.4';
+const String appVersion = '1.2.5';
 const Color teal = Color(0xFF00808C);
 
 // Fit-to-window scaling: everything stays visible at any window
@@ -145,6 +145,8 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _classicMenu = false;
   bool _startWithWindows = false;
   bool _closeToTray = false;
+  bool _printScreenSnipping = true;
+  bool _hideShortcutArrows = false;
   Timer? _trayPoll;
   Timer? _watchTimer;
   String _backupPath = '';
@@ -217,6 +219,8 @@ class _ClosetHomeState extends State<ClosetHome> {
         _classicMenu = states['classic_context_menu'] == true;
         _startWithWindows = states['start_with_windows'] == true;
         _closeToTray = states['close_to_tray'] == true;
+        _printScreenSnipping = states['print_screen_snipping'] != false;
+        _hideShortcutArrows = states['hide_shortcut_arrows'] == true;
         _backupPath = (states['backup_file_path'] ?? '').toString();
         _drives = drives;
       });
@@ -314,6 +318,35 @@ class _ClosetHomeState extends State<ClosetHome> {
               'The setting could not be applied, so the toggle was left unchanged.');
         }
       }, label: 'Close minimizes to tray');
+
+  Future<void> _togglePrintScreenSnipping(bool on) => _runBusy(() async {
+        _ownDialog();
+        _setProgress('Print Screen snipping: applying…', 0.5);
+        final r = await RustBridge.applyPrintScreenSnipping(on);
+        _logLines(r['log']);
+        if (r['ok'] == true) {
+          setState(() => _printScreenSnipping = on);
+        } else {
+          await _surfaceFailure('Print Screen snipping failed',
+              'The setting could not be applied, so the toggle was left unchanged. Check the Log for detail.');
+        }
+      }, label: 'Print Screen snipping');
+
+  Future<void> _toggleHideShortcutArrows(bool on) => _runBusy(() async {
+        _ownDialog();
+        _setProgress('Shortcut arrows: applying…', 0.5);
+        final r = await RustBridge.applyHideShortcutArrows(on);
+        _logLines(r['log']);
+        if (r['ok'] == true) {
+          setState(() => _hideShortcutArrows = on);
+          await _promptRestartExplorer(on
+              ? 'Shortcut arrows are hidden.'
+              : 'Shortcut arrows are back.');
+        } else {
+          await _surfaceFailure('Shortcut arrows failed',
+              'The registry change did not succeed, so the toggle was left unchanged. Check the Log for detail.');
+        }
+      }, label: 'Shortcut arrows');
 
   // Checked on every opening (silent) and from the sidebar button
   // (manual). The Rust core compares the latest release version and
@@ -1231,7 +1264,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         final beforeTray = _trayAll;
         final beforeCopilot = _copilot;
         final beforeClassic = _classicMenu;
-        _logLine("Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF.");
+        _logLine("Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF, Print Screen snipping OFF, shortcut arrows shown.");
         final r = await RustBridge.resetDefaults();
         _logLines(r['log']);
         final s = await RustBridge.getStates();
@@ -1244,6 +1277,8 @@ class _ClosetHomeState extends State<ClosetHome> {
           _classicMenu = s['classic_context_menu'] == true;
           _startWithWindows = s['start_with_windows'] == true;
           _closeToTray = s['close_to_tray'] == true;
+          _printScreenSnipping = s['print_screen_snipping'] != false;
+          _hideShortcutArrows = s['hide_shortcut_arrows'] == true;
         });
         if (beforeTray != _trayAll || beforeCopilot != _copilot || beforeClassic != _classicMenu) {
           _logLine('Restarting Explorer so the taskbar picks up the reset (the taskbar will briefly disappear and come back).');
@@ -1272,6 +1307,8 @@ class _ClosetHomeState extends State<ClosetHome> {
         'classic_context_menu': _classicMenu,
         'start_with_windows': _startWithWindows,
         'close_to_tray': _closeToTray,
+        'print_screen_snipping': _printScreenSnipping,
+        'hide_shortcut_arrows': _hideShortcutArrows,
       });
       _setProgress('Audit: checking Copilot app/pin and tray icons…', 0.8);
     }, label: 'Audit');
@@ -1293,6 +1330,8 @@ class _ClosetHomeState extends State<ClosetHome> {
           case 'classic_context_menu': _classicMenu = intended; break;
           case 'start_with_windows': _startWithWindows = intended; break;
           case 'close_to_tray': _closeToTray = intended; break;
+          case 'print_screen_snipping': _printScreenSnipping = intended; break;
+          case 'hide_shortcut_arrows': _hideShortcutArrows = intended; break;
         }
       }
     });
@@ -1359,6 +1398,8 @@ class _ClosetHomeState extends State<ClosetHome> {
     if (drifted.contains('classic_context_menu')) await _toggleClassicMenu(_classicMenu);
     if (drifted.contains('start_with_windows')) await _toggleStartWithWindows(_startWithWindows);
     if (drifted.contains('close_to_tray')) await _toggleCloseToTray(_closeToTray);
+    if (drifted.contains('print_screen_snipping')) await _togglePrintScreenSnipping(_printScreenSnipping);
+    if (drifted.contains('hide_shortcut_arrows')) await _toggleHideShortcutArrows(_hideShortcutArrows);
     await _audit(afterReapply: true);
   }
 
@@ -1482,7 +1523,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           const SizedBox(height: 12),
           _card('Windows Annoyances', [
             Text(
-                'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'}'),
+                'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'} · Print Screen snipping ${_printScreenSnipping ? 'on' : 'off'} · Shortcut arrows ${_hideShortcutArrows ? 'hidden' : 'shown'}'),
             ElevatedButton(
                 onPressed: () => setState(() => _nav = Nav.annoyances),
                 child: const Text('Open Windows Annoyances')),
@@ -1842,7 +1883,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         expandedCrossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back). This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
+          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back), Print Screen snipping OFF, and shortcut arrows shown. This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
         ],
       ),
       ], [
@@ -1887,6 +1928,22 @@ class _ClosetHomeState extends State<ClosetHome> {
         'Windows 11 hides the real right-click menu behind "Show more options" unless you Shift+right-click. With this on, right-click shows the full classic menu directly. Turning it off brings the Windows 11 menu back. Either way you will be asked whether to restart Explorer so it takes effect.',
         'Note: this is per-user and fully reversible. A major Windows update could reset it, in which case just flip the toggle again.',
         _toggleClassicMenu,
+      ),
+      _toggleRow(
+        'Print Screen opens Snipping Tool (always a new snip)',
+        _printScreenSnipping,
+        'Print Screen starts a new snip session every time, even if Snipping Tool is already open.',
+        'Sets Windows\' own Print Screen snipping setting, and while Utility Closet is resident it also registers a Print Screen hotkey that launches a fresh snip session — so pressing Print Screen again while Snipping Tool is already open starts a new snip instead of just focusing the existing window. Alt+Print Screen (active window) and Win+Print Screen (save to Pictures) are untouched.',
+        'Note: the always-a-new-snip part needs Utility Closet running (tray). Without it, Windows\' setting still opens Snipping Tool, just with Windows\' usual behaviour. Turning this off restores Print Screen copying the screen to the clipboard.',
+        _togglePrintScreenSnipping,
+      ),
+      _toggleRow(
+        'Hide shortcut arrows',
+        _hideShortcutArrows,
+        'Desktop shortcut icons lose the little arrow overlay. Restarts Explorer.',
+        'Points the shortcut-overlay icon (Shell Icons value 29) at a blank icon, so shortcuts look like regular icons. Turning it off deletes the value and the arrows come back. Either way you will be asked whether to restart Explorer so it takes effect.',
+        null,
+        _toggleHideShortcutArrows,
       ),
       ]),
     ]);

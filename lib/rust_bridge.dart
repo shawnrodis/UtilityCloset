@@ -173,6 +173,10 @@ class RustBridge {
       _iso('uc_apply_start_with_windows', jsonEncode({'on': on}));
   static Future<Map<String, dynamic>> applyCloseToTray(bool on) =>
       _iso('uc_apply_close_to_tray', jsonEncode({'on': on}));
+  static Future<Map<String, dynamic>> applyPrintScreenSnipping(bool on) =>
+      _iso('uc_apply_print_screen_snipping', jsonEncode({'on': on}));
+  static Future<Map<String, dynamic>> applyHideShortcutArrows(bool on) =>
+      _iso('uc_apply_hide_shortcut_arrows', jsonEncode({'on': on}));
   static Future<Map<String, dynamic>> trayStart(
           {required bool closeToTray, required bool hide}) =>
       _iso('uc_tray_start',

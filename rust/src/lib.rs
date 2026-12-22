@@ -644,6 +644,8 @@ fn get_states_value() -> serde_json::Value {
         "classic_context_menu": is_classic_context_menu(),
         "start_with_windows": is_start_with_windows(),
         "close_to_tray": intended_states().get("close_to_tray").copied().unwrap_or(false),
+        "print_screen_snipping": print_screen_snipping_intended(),
+        "hide_shortcut_arrows": is_hide_shortcut_arrows(),
         "tray_active": TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
         "dark_mode": is_dark_mode(),
         "backup_dir": backup_dir().to_string_lossy(),
@@ -1708,6 +1710,55 @@ fn apply_classic_context_menu(on: bool) -> bool {
     }
 }
 
+/// Print Screen -> Snipping Tool, reliably. Two layers:
+/// 1. Windows' own PrintScreenKeyForSnippingEnabled, so the key
+///    opens Snipping Tool even when Utility Closet is not resident.
+/// 2. While resident, a global Print Screen hotkey that launches
+///    ms-screenclip: — that starts a NEW snip session even when
+///    Snipping Tool is already open (the Windows setting alone
+///    can just focus the existing window, which is the
+///    unreliability this exists to fix).
+/// Default on (no recorded intent yet).
+fn print_screen_snipping_intended() -> bool {
+    intended_states().get("print_screen_snipping").copied().unwrap_or(true)
+}
+fn is_print_screen_registry_on() -> bool {
+    reg_dword(r"HKCU\Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled") == Some(1)
+}
+fn apply_print_screen_snipping(on: bool) -> bool {
+    let reg_ok = reg_add(r"HKCU\Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled", "REG_DWORD", if on { "1" } else { "0" });
+    PRINT_SCREEN_SNIPPING.store(on, std::sync::atomic::Ordering::SeqCst);
+    tray_win::sync_print_screen_hotkey();
+    // Hotkey only matters while resident; if the tray thread is
+    // up, give it a moment to (un)register and verify.
+    if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        for _ in 0..25 {
+            if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) == on { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) != on {
+            return false;
+        }
+    }
+    reg_ok
+}
+
+/// Hide the shortcut arrow overlay: Shell Icons value 29 points
+/// at a blank icon. Deleting the value restores the arrow.
+const SHELL_ICONS_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons";
+const BLANK_ICON: &str = r"%windir%\System32\shell32.dll,-50";
+fn is_hide_shortcut_arrows() -> bool {
+    reg_sz(SHELL_ICONS_KEY, "29").map(|v| v.trim().eq_ignore_ascii_case(BLANK_ICON)).unwrap_or(false)
+}
+fn apply_hide_shortcut_arrows(on: bool) -> bool {
+    if on {
+        reg_add(SHELL_ICONS_KEY, "29", "REG_SZ", BLANK_ICON) && is_hide_shortcut_arrows()
+    } else {
+        let _ = new_cmd("reg").args(["delete", SHELL_ICONS_KEY, "/v", "29", "/f"]).output();
+        !is_hide_shortcut_arrows()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Copilot app install / uninstall (exact egui sequence)
 // ---------------------------------------------------------------------------
@@ -2064,6 +2115,9 @@ static TRAY_EVENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ORIG_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUBCLASS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRINT_SCREEN_SNIPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PRINT_SCREEN_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// X reaches the window as WM_SYSCOMMAND/SC_CLOSE first; only
 /// DefWindowProc turns that into WM_CLOSE. Intercept both: if
@@ -2184,11 +2238,14 @@ mod tray_win {
         fn DestroyMenu(menu:Hwnd)->i32;
         fn GetCursorPos(p:*mut Point)->i32;
         fn PostMessageW(h:Hwnd,m:u32,w:usize,l:isize)->i32;
+        fn RegisterHotKey(h:Hwnd,id:i32,modifiers:u32,vk:u32)->i32;
+        fn UnregisterHotKey(h:Hwnd,id:i32)->i32;
     }
     #[link(name="shell32")]
     extern "system" {
         fn Shell_NotifyIconW(msg:u32,data:*mut NotifyIconDataW)->i32;
         fn ExtractIconExW(file:*const u16,index:i32,large:*mut Hwnd,small:*mut Hwnd,count:u32)->u32;
+        fn ShellExecuteW(h:Hwnd,op:*const u16,file:*const u16,params:*const u16,dir:*const u16,show:i32)->Hwnd;
     }
     #[link(name="kernel32")]
     extern "system" {
@@ -2200,6 +2257,33 @@ mod tray_win {
     }
     fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
     const WM_TRAY:u32=0x8000+1;
+    const WM_SYNC_HOTKEY:u32=0x8000+2;
+    const HOTKEY_ID:i32=1;
+    /// (Un)register the Print Screen hotkey on the tray thread
+    /// (hotkeys belong to the registering thread's message loop).
+    unsafe fn sync_hotkey(h:Hwnd){
+        if PRINT_SCREEN_SNIPPING.load(Ordering::SeqCst){
+            if !PRINT_SCREEN_HOTKEY.load(Ordering::SeqCst){
+                // MOD_NOREPEAT (0x4000), VK_SNAPSHOT (0x2C).
+                let ok=RegisterHotKey(h,HOTKEY_ID,0x4000,0x2C)!=0;
+                PRINT_SCREEN_HOTKEY.store(ok,Ordering::SeqCst);
+            }
+        } else if PRINT_SCREEN_HOTKEY.swap(false,Ordering::SeqCst){
+            UnregisterHotKey(h,HOTKEY_ID);
+        }
+    }
+    pub fn sync_print_screen_hotkey(){
+        let h=TRAY_HWND.load(Ordering::SeqCst);
+        if h!=0{ unsafe{ PostMessageW(h as Hwnd,WM_SYNC_HOTKEY,0,0); } }
+    }
+    unsafe fn launch_new_snip(){
+        // ms-screenclip: starts a fresh snip session even when
+        // Snipping Tool is already open.
+        let r=ShellExecuteW(std::ptr::null_mut(),wide("open").as_ptr(),wide("ms-screenclip:").as_ptr(),std::ptr::null(),std::ptr::null(),1);
+        if (r as usize)<=32{
+            let _=new_cmd("explorer.exe").arg("ms-screenclip:").spawn();
+        }
+    }
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
         if should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst)){
             ShowWindow(h,0); return 0;
@@ -2277,6 +2361,14 @@ mod tray_win {
         TRAY_EVENT.store(1,Ordering::SeqCst);
     }
     unsafe extern "system" fn tray_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
+        if m==0x0312 && w as i32==HOTKEY_ID{ // WM_HOTKEY
+            launch_new_snip();
+            return 0;
+        }
+        if m==WM_SYNC_HOTKEY{
+            sync_hotkey(h);
+            return 0;
+        }
         if m==WM_TRAY{
             let ev=(l as u32)&0xffff;
             if ev==0x0205 { // WM_RBUTTONUP
@@ -2317,6 +2409,9 @@ mod tray_win {
             RegisterClassW(&wc);
             let hwnd=CreateWindowExW(0,cls.as_ptr(),wide("Utility Closet Tray").as_ptr(),0,0,0,0,0,(-3isize) as Hwnd,std::ptr::null_mut(),GetModuleHandleW(std::ptr::null()),std::ptr::null_mut());
             if hwnd.is_null(){ TRAY_ACTIVE.store(false,Ordering::SeqCst); return; }
+            TRAY_HWND.store(hwnd as usize,Ordering::SeqCst);
+            PRINT_SCREEN_SNIPPING.store(print_screen_snipping_intended(),Ordering::SeqCst);
+            sync_hotkey(hwnd);
             let mut icon:Hwnd=std::ptr::null_mut();
             ExtractIconExW(wide(&current_exe_path()).as_ptr(),0,std::ptr::null_mut(),&mut icon,1);
             let mut data:NotifyIconDataW=std::mem::zeroed();
@@ -2372,9 +2467,10 @@ mod tray_win {
     pub fn ensure_subclass()->bool{false}
     pub fn hide_main(){}
     pub fn claim_single_instance(_tray:bool)->bool{true}
+    pub fn sync_print_screen_hotkey(){}
 }
 
-const INTENDED_KEYS: [(&str, &str); 8] = [
+const INTENDED_KEYS: [(&str, &str); 10] = [
     ("forced_shutdown", "IntendedForcedShutdown"),
     ("instant_close_frozen", "IntendedInstantCloseFrozen"),
     ("welcome_experience_on", "IntendedWelcomeExperience"),
@@ -2383,6 +2479,8 @@ const INTENDED_KEYS: [(&str, &str); 8] = [
     ("classic_context_menu", "IntendedClassicContextMenu"),
     ("start_with_windows", "IntendedStartWithWindows"),
     ("close_to_tray", "IntendedCloseToTray"),
+    ("print_screen_snipping", "IntendedPrintScreenSnipping"),
+    ("hide_shortcut_arrows", "IntendedHideShortcutArrows"),
 ];
 
 fn parse_intended_text(text: &str) -> std::collections::HashMap<String, bool> {
@@ -2491,11 +2589,14 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let classic = want("classic_context_menu", false);
     let start_win = want("start_with_windows", false);
     let close_tray = want("close_to_tray", false);
+    let print_screen = want("print_screen_snipping", true);
+    let hide_arrows = want("hide_shortcut_arrows", false);
     record_intended(&[
         ("forced_shutdown", forced), ("instant_close_frozen", instant),
         ("welcome_experience_on", welcome), ("show_all_tray_icons", tray),
         ("copilot_enabled", copilot), ("classic_context_menu", classic),
         ("start_with_windows", start_win), ("close_to_tray", close_tray),
+        ("print_screen_snipping", print_screen), ("hide_shortcut_arrows", hide_arrows),
     ]);
 
     // Forced + instant share the Desktop timeouts; expected values
@@ -2581,7 +2682,17 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
         check("Close intercept", !close_tray || SUBCLASS_OK.load(std::sync::atomic::Ordering::SeqCst),
             if SUBCLASS_OK.load(std::sync::atomic::Ordering::SeqCst) { "Close intercept installed on the main window".into() } else { "Close intercept NOT installed — X will quit".into() }),
     ]);
-    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item, start_item, close_item];
+    let print_item = audit_item("print_screen_snipping", "Print Screen opens Snipping Tool", print_screen, is_print_screen_registry_on(), vec![
+        check("PrintScreenKeyForSnippingEnabled", is_print_screen_registry_on() == print_screen,
+            format!("PrintScreenKeyForSnippingEnabled = {} (expected {})", if is_print_screen_registry_on() { "1" } else { "0 or missing" }, if print_screen { "1" } else { "0" })),
+        check("Resident hotkey", !print_screen || PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst),
+            if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) { "Print Screen hotkey registered (new snip even if Snipping Tool is open)".into() } else { "Hotkey not registered this session — Windows setting still applies".into() }),
+    ]);
+    let arrows_item = audit_item("hide_shortcut_arrows", "Hide shortcut arrows", hide_arrows, is_hide_shortcut_arrows(), vec![
+        check("Shell Icons 29", is_hide_shortcut_arrows() == hide_arrows,
+            format!("Shell Icons\\29 = {} (expected {})", reg_sz(SHELL_ICONS_KEY, "29").unwrap_or_else(|| "missing".into()), if hide_arrows { BLANK_ICON } else { "missing" })),
+    ]);
+    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item, start_item, close_item, print_item, arrows_item];
     let drifted: Vec<String> = items.iter()
         .filter(|i| i["ok"].as_bool() != Some(true))
         .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
@@ -2602,7 +2713,7 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     let copilot_before = before["copilot_enabled"].as_bool().unwrap_or(true);
     let classic_before = before["classic_context_menu"].as_bool().unwrap_or(false);
     log.push(
-        "Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF.".to_string(),
+        "Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF, Print Screen snipping OFF, shortcut arrows shown.".to_string(),
     );
     if apply_forced_shutdown(false) {
         // Forced OFF resets HungAppTimeout to 5000, so instant close
@@ -2644,11 +2755,18 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     }
     let _ = apply_start_with_windows(false);
     apply_close_to_tray(false);
+    if apply_print_screen_snipping(false) {
+        log.push("Print Screen snipping reset to OFF.".to_string());
+    }
+    if apply_hide_shortcut_arrows(false) {
+        log.push("Shortcut arrows restored (Windows default).".to_string());
+    }
     record_intended(&[
         ("forced_shutdown", false), ("instant_close_frozen", false),
         ("welcome_experience_on", true), ("show_all_tray_icons", false),
         ("copilot_enabled", true), ("classic_context_menu", false),
         ("start_with_windows", false), ("close_to_tray", false),
+        ("print_screen_snipping", false), ("hide_shortcut_arrows", false),
     ]);
     let states = get_states_value();
     let explorer_restart_needed = tray_before != states["show_all_tray_icons"].as_bool().unwrap_or(false)
@@ -3357,6 +3475,22 @@ pub extern "C" fn uc_apply_close_to_tray(input: *const c_char) -> *mut c_char {
         "Failed to change the close-to-tray setting."))
 }
 #[no_mangle]
+pub extern "C" fn uc_apply_print_screen_snipping(input: *const c_char) -> *mut c_char {
+    let on = parse_bool_input(&cstr_to_string(input));
+    json_ptr(apply_toggle_json("print_screen_snipping", on, apply_print_screen_snipping,
+        "Print Screen snipping ON: Print Screen always starts a new Snipping Tool session, even if it is already open.",
+        "Print Screen snipping OFF: Print Screen copies the screen to the clipboard again.",
+        "Failed to change the Print Screen setting — the toggle was left unchanged."))
+}
+#[no_mangle]
+pub extern "C" fn uc_apply_hide_shortcut_arrows(input: *const c_char) -> *mut c_char {
+    let on = parse_bool_input(&cstr_to_string(input));
+    json_ptr(apply_toggle_json("hide_shortcut_arrows", on, apply_hide_shortcut_arrows,
+        "Shortcut arrows hidden (after Explorer restarts).",
+        "Shortcut arrows restored (after Explorer restarts).",
+        "Failed to change the shortcut-arrow setting — the toggle was left unchanged."))
+}
+#[no_mangle]
 pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
     let v: serde_json::Value = serde_json::from_str(&cstr_to_string(input)).unwrap_or_default();
     let close = v.get("close_to_tray").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -3560,6 +3694,13 @@ mod tests {
         assert_eq!(weaker["status"], "weaker");
         assert_eq!(pass["status"], "pass");
         assert_eq!(drift["intended"], true);
+    }
+
+    #[test]
+    fn intended_keys_include_new_toggles() {
+        let m = parse_intended_text("IntendedPrintScreenSnipping=0\nIntendedHideShortcutArrows=1\n");
+        assert_eq!(m.get("print_screen_snipping"), Some(&false));
+        assert_eq!(m.get("hide_shortcut_arrows"), Some(&true));
     }
 
     #[test]

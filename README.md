@@ -36,6 +36,14 @@ desktop shortcuts and an uninstaller.
   <img src="assets/screenshot-annoyances.png" alt="Windows Annoyances: forced shutdown, instant close, welcome experience, tray icons, and Copilot toggles" width="640">
 </p>
 
+## What's new in v1.2.5
+
+Two new Windows Annoyances toggles. "Print Screen opens Snipping
+Tool (always a new snip)" makes Print Screen start a fresh snip
+session every time, even when Snipping Tool is already open.
+"Hide shortcut arrows" removes the arrow overlay from shortcut
+icons. Audit and Reset to defaults cover both.
+
 ## What's new in v1.2.4
 
 Fixes the Start with Windows toggle reporting failure when it had
@@ -140,8 +148,10 @@ page** instead of being stranded. Older release notes are on the
 - **Windows Annoyances:** force shutdown or restart, instantly close
   frozen apps, Windows welcome experience, always show all tray icons,
   Microsoft Copilot (off uninstalls the app, on reinstalls it via
-  winget; Microsoft 365 Copilot is left alone), and the classic
-  Windows 11 context menu (full right-click menu, no Shift needed). Reset to defaults
+  winget; Microsoft 365 Copilot is left alone), the classic
+  Windows 11 context menu (full right-click menu, no Shift needed),
+  Print Screen always starting a new Snipping Tool session, and
+  hiding shortcut arrows. Reset to defaults
   covers every toggle on the page.
 - Log with Copy Log, Check for updates, Reinstall / patch, and About.
 
