@@ -2138,10 +2138,11 @@ class _ClosetHomeState extends State<ClosetHome> {
               child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Container(
+          SizedBox(
             width: (logicalWidth * 0.2).clamp(200.0, 320.0),
-            color: navySidebar,
-            child: CustomScrollView(
+            child: Material(
+              color: navySidebar,
+              child: CustomScrollView(
               slivers: [
                 SliverFillRemaining(
                   hasScrollBody: false,
@@ -2258,6 +2259,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                   ),
                 ),
               ],
+              ),
             ),
           ),
           const VerticalDivider(width: 1),
