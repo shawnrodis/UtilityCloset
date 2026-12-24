@@ -58,6 +58,13 @@ and only the restart waits for a safe moment). A failed install rolls back to th
 previous build; the sidebar shows an auto-update status line,
 and after an update a dismissible note shows what changed.
 
+Patched 2026-12-24: auto-update audit fixes — the silent
+installer is now waited on so proof/rollback/relaunch cannot
+race it, download verification fails closed when GitHub reports
+no size or SHA-256 digest, automatic downloads are paced in the
+background so a fullscreen game is not disturbed, and a manual
+install deferred by busy work keeps its bypass.
+
 Patched 2026-12-24: removed the staged-rollout wait (non-server
 machines no longer wait about an hour, server copy no longer
 goes first) — updates install as soon as they are found, still

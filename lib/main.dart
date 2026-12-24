@@ -109,6 +109,26 @@ bool inQuietRestartWindow(DateTime nowUtc) {
   return mins >= 12 * 60 + 30 && mins < 21 * 60;
 }
 
+/// Automatic downloads are paced to this rate so background
+/// download/verify stays low-I/O and never disturbs a
+/// fullscreen game; manual Check/Reinstall downloads are not
+/// paced.
+const int autoDownloadBytesPerSecond = 4 * 1024 * 1024;
+
+/// How long to pause after receiving [bytesSoFar] in [elapsed]
+/// to hold the automatic download at
+/// [autoDownloadBytesPerSecond]. Zero when already at or below
+/// the rate (a slow network paces itself).
+Duration backgroundPacingDelay({
+  required int bytesSoFar,
+  required Duration elapsed,
+}) {
+  if (bytesSoFar <= 0) return Duration.zero;
+  final targetMs = bytesSoFar * 1000 ~/ autoDownloadBytesPerSecond;
+  final waitMs = targetMs - elapsed.inMilliseconds;
+  return waitMs > 0 ? Duration(milliseconds: waitMs) : Duration.zero;
+}
+
 bool startMinimizedToTray = false;
 void main(List<String> args) {
   startMinimizedToTray = args.contains('--tray');
@@ -604,7 +624,9 @@ class _ClosetHomeState extends State<ClosetHome> {
             : 'Update found: v${r['version']} (you have v$appVersion) — installing automatically, no press needed.');
         _diag('Auto-update: v${r['version']} found · ${_clock(DateTime.now())}');
         if (manual) _manualInstallPending = true;
-        await _maybeInstall(manual: manual);
+        // A periodic check must not lose a manual install that
+        // was deferred by busy work.
+        await _maybeInstall(manual: manual || _manualInstallPending);
       } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
         _updateFailures = 0;
         setState(() => _updateInfo = null);
@@ -778,9 +800,18 @@ class _ClosetHomeState extends State<ClosetHome> {
           final sink = dest.openWrite();
           var got = 0;
           var lastPct = -1;
+          // Automatic downloads are paced low-I/O so background
+          // download/verify never disturbs a fullscreen game;
+          // manual Check/Reinstall runs at full speed.
+          final pacing = Stopwatch()..start();
           await for (final chunk in req.stream) {
             sink.add(chunk);
             got += chunk.length;
+            if (auto) {
+              final wait = backgroundPacingDelay(
+                  bytesSoFar: got, elapsed: pacing.elapsed);
+              if (wait > Duration.zero) await Future.delayed(wait);
+            }
             // Throttle rebuilds to whole-percent changes instead
             // of two setStates per network chunk.
             if (total > 0) {

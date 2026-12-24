@@ -2853,9 +2853,8 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
 // running version AND with the fingerprint (name|size|updated_at|digest)
 // of the asset this install came from. Same version + a different
 // fingerprint = a patched build was re-uploaded under the same version
-// number, and it is offered too. Dismissing is per asset fingerprint:
-// that exact asset stays quiet on silent checks, a newer version or a
-// re-patched asset asks again, and a manual check always shows it.
+// number, and it is offered too. No dismissal blocks an automatic update; only the
+// post-update changelog note is dismissible.
 // Downloading lives in Dart (progress UI); verification (exact name,
 // size, MZ header, SHA-256 against GitHub's digest) and the silent
 // install + relaunch helper live here.
@@ -3123,9 +3122,11 @@ fn check_update_value(current_version: &str, _manual: bool) -> serde_json::Value
 }
 
 /// Verify a downloaded installer before anything runs it: exact asset
-/// name, exact size (when known), MZ header, and SHA-256 against
-/// GitHub's published digest (when present). A redirect/error page or
-/// a truncated/tampered file must never be launched.
+/// name, exact size, MZ header, and SHA-256 against GitHub's
+/// published digest. Fail-closed: a missing size or a missing /
+/// malformed digest rejects the download — an unverifiable file is
+/// never auto-installed. A redirect/error page or a
+/// truncated/tampered file must never be launched.
 fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, digest: &str) -> serde_json::Value {
     use sha2::Digest;
     use std::io::Read;
@@ -3141,7 +3142,10 @@ fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, di
         Ok(m) => m.len(),
         Err(e) => return fail(&format!("Could not read the downloaded installer: {e}")),
     };
-    if asset_size > 0 && meta_len != asset_size {
+    if asset_size == 0 {
+        return fail("Release reported no installer size; refusing to install unverified.");
+    }
+    if meta_len != asset_size {
         return fail("Downloaded installer size does not match the release asset.");
     }
     let mut file = match std::fs::File::open(path) {
@@ -3172,8 +3176,11 @@ fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, di
         return fail("Downloaded installer changed size while verifying.");
     }
     let sha = format!("{:x}", hasher.finalize());
-    let want_sha = digest.trim().strip_prefix("sha256:").unwrap_or(digest.trim());
-    if !want_sha.is_empty() && !sha.eq_ignore_ascii_case(want_sha) {
+    let want_sha = digest.trim().strip_prefix("sha256:").unwrap_or("");
+    if want_sha.len() != 64 || !want_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return fail("Release reported no SHA-256 digest; refusing to install unverified.");
+    }
+    if !sha.eq_ignore_ascii_case(want_sha) {
         return fail("Downloaded installer SHA-256 does not match GitHub's digest.");
     }
     serde_json::json!({ "ok": true, "sha256": sha, "size": total })
@@ -3201,8 +3208,12 @@ fn build_update_bat(
     let current_exe = current_exe.replace('"', "");
     let version = version.replace('"', "");
     let tray_arg = if relaunch_tray { " --tray" } else { "" };
+    // start /wait either way: the installer is a GUI-subsystem
+    // exe, so a bare invocation returns immediately and the
+    // proof/relaunch below would race the install. /S keeps the
+    // automatic path silent — waiting is not interactive.
     let install_cmd = if silent {
-        format!("\"{installer}\" /S\r\n")
+        format!("start /wait \"\" \"{installer}\" /S\r\n")
     } else {
         format!("start /wait \"\" \"{installer}\"\r\n")
     };
@@ -4160,16 +4171,22 @@ mod tests {
         // so pin the digest of the exact bytes from a fixed vector:
         // sha256("MZabc") computed independently.
         std::fs::write(&path, b"MZabc").unwrap();
-        let good = verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, "");
+        // sha256("MZabc"), computed independently of the crate.
+        let sha = "b3c33302a88a0806b0ab0ba3be9dc102e6026a7bb82e11d1811c873d8aa64219";
+        let good = verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, &format!("sha256:{sha}"));
         assert_eq!(good["ok"], true, "{good}");
-        let sha = good["sha256"].as_str().unwrap().to_string();
-        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, &format!("sha256:{sha}"))["ok"], true);
+        assert_eq!(good["sha256"], sha);
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, &format!("sha256:{}", "0".repeat(64)))["ok"], false);
+        // Fail-closed: missing/malformed digest or missing size
+        // never verifies, even for a genuine installer.
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, "")["ok"], false);
         assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 5, "sha256:0000")["ok"], false);
-        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 6, "")["ok"], false);
-        assert_eq!(verify_download(&path, "Other.exe", 5, "")["ok"], false);
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 0, &format!("sha256:{sha}"))["ok"], false);
+        assert_eq!(verify_download(&path, "UtilityCloset-Setup-v1.2.0.exe", 6, &format!("sha256:{sha}"))["ok"], false);
+        assert_eq!(verify_download(&path, "Other.exe", 5, &format!("sha256:{sha}"))["ok"], false);
         let html = dir.join("UtilityCloset-Setup-v1.2.1.exe");
         std::fs::write(&html, b"<html>not an installer</html>").unwrap();
-        assert_eq!(verify_download(&html, "UtilityCloset-Setup-v1.2.1.exe", 0, "")["ok"], false);
+        assert_eq!(verify_download(&html, "UtilityCloset-Setup-v1.2.1.exe", 29, &format!("sha256:{sha}"))["ok"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4179,9 +4196,9 @@ mod tests {
             r"C:\Temp\UtilityCloset-Setup-v1.2.6.exe", true,
             r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe",
             "1.2.6", true);
-        assert!(bat.contains("\"C:\\Temp\\UtilityCloset-Setup-v1.2.6.exe\" /S"), "{bat}");
-        // Automatic install has NO interactive fallback.
-        assert!(!bat.contains("start /wait"), "{bat}");
+        // Silent, but waited on: a bare GUI-exe invocation would
+        // return at once and proof/relaunch would race the install.
+        assert!(bat.contains("start /wait \"\" \"C:\\Temp\\UtilityCloset-Setup-v1.2.6.exe\" /S"), "{bat}");
         // Backup before install, rollback on failure, marker proof.
         assert!(bat.contains("robocopy \"%INSTDIR%\" \"%BACKUP%\""), "{bat}");
         assert!(bat.contains(":rollback"), "{bat}");

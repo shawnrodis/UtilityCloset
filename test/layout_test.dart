@@ -43,6 +43,21 @@ void main() {
     expect(updateCheckDelay(9, 0.5), const Duration(minutes: 60));
   });
 
+  test('background download pacing holds the low-I/O rate', () {
+    expect(
+        backgroundPacingDelay(
+            bytesSoFar: 8 * 1024 * 1024,
+            elapsed: const Duration(seconds: 1)),
+        const Duration(seconds: 1));
+    expect(
+        backgroundPacingDelay(
+            bytesSoFar: 4 * 1024 * 1024,
+            elapsed: const Duration(seconds: 1)),
+        Duration.zero);
+    expect(backgroundPacingDelay(bytesSoFar: 0, elapsed: Duration.zero),
+        Duration.zero);
+  });
+
   test('quiet restart window Tue-Sat 12:30-21:00 Eastern', () {
     // Thu 2026-12-24 17:30 UTC = 12:30 EST: quiet starts.
     expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 17, 30)), isTrue);
