@@ -67,8 +67,8 @@ double uiScaleForSize(double width, double height) {
 // Checked on opening and periodically while open (including
 // tray-resident); a found update downloads, verifies, installs
 // silently and relaunches with no press. The sidebar button is
-// the manual path and bypasses the staged-rollout and
-// quiet-restart gates (never the busy gate).
+// the manual path and bypasses the quiet-restart gates
+// (never the busy gate). No rollout delay.
 
 /// Next periodic check: ~10 min after success, exponential
 /// backoff 10/20/40/60 min after failures, ±20% jitter either way
@@ -107,27 +107,6 @@ bool inQuietRestartWindow(DateTime nowUtc) {
   }
   final mins = et.hour * 60 + et.minute;
   return mins >= 12 * 60 + 30 && mins < 21 * 60;
-}
-
-/// Staged rollout: the server copy updates first; every other
-/// machine waits ~1h after the asset lands (plus a stable
-/// 0-15 min per-machine spread) so a bad build is caught on the
-/// server before it reaches the main PC.
-int stagedDelayMinutes(String fingerprint, String hostname) {
-  if (hostname.toUpperCase().contains('SERVER')) return 0;
-  var hash = 0;
-  for (final c in '$fingerprint|$hostname'.codeUnits) {
-    hash = (hash * 31 + c) & 0x7fffffff;
-  }
-  return 60 + hash % 16;
-}
-
-DateTime? stagedEligibleAt(
-    String assetUpdatedAt, String fingerprint, String hostname) {
-  final t = DateTime.tryParse(assetUpdatedAt);
-  if (t == null) return null;
-  return t.toUtc().add(
-      Duration(minutes: stagedDelayMinutes(fingerprint, hostname)));
 }
 
 bool startMinimizedToTray = false;
@@ -336,7 +315,6 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _manualInstallPending = false;
   bool _windowVisible = true;
   bool _foregroundFullscreen = false;
-  String _computerName = '';
   Map<String, dynamic>? _changelog;
   String _stagedInstaller = '';
   String _stagedFingerprint = '';
@@ -422,7 +400,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         _closeToTray = states['close_to_tray'] == true;
         _hideShortcutArrows = states['hide_shortcut_arrows'] == true;
         _backupPath = (states['backup_file_path'] ?? '').toString();
-        _computerName = (states['computer'] ?? '').toString();
         _windowVisible = !startMinimizedToTray;
         _drives = drives;
       });
@@ -556,7 +533,7 @@ class _ClosetHomeState extends State<ClosetHome> {
 
   // Checked on every opening and periodically while open
   // (silent, automatic) and from the sidebar button (manual,
-  // bypasses staged-rollout/quiet gates). The Rust core compares
+  // bypasses the quiet gates). The Rust core compares
   // the latest release version and the asset fingerprint
   // (name|size|updated_at|digest) against the installed asset,
   // so a same-version patched build is installed too. No press
@@ -671,8 +648,8 @@ class _ClosetHomeState extends State<ClosetHome> {
         wait, () => _maybeInstall(manual: manual || _manualInstallPending));
   }
 
-  // Busy always defers (even manual). Staged-rollout, fullscreen
-  // and quiet-hours gates are checked again just before restart
+  // Busy always defers (even manual). Fullscreen and
+  // quiet-hours gates are checked again just before restart
   // in _downloadAndInstallUpdate, so the installer can download,
   // verify and stage while they apply.
   Future<void> _maybeInstall({bool manual = false}) async {
@@ -844,28 +821,18 @@ class _ClosetHomeState extends State<ClosetHome> {
       _logLine(
           'Update: verified $name (SHA-256 ${verified['sha256']}).');
       // Restart gates, checked after download/verify so the
-      // installer stages while they apply: staged rollout
-      // (server first, ~1h), fullscreen foreground, quiet hours
-      // Tue-Sat 12:30-21:00 ET, and busy. Manual installs
-      // bypass all but busy.
+      // installer downloads during a game/fullscreen app and
+      // installs at the next safe moment: fullscreen
+      // foreground, quiet hours Tue-Sat 12:30-21:00 ET, and
+      // busy. No rollout delay. Manual installs bypass all
+      // but busy.
       if (auto) {
         final now = DateTime.now().toUtc();
-        final eligible = stagedEligibleAt(
-            (info['asset_updated_at'] ?? info['published_at'] ?? '')
-                .toString(),
-            fingerprint,
-            _computerName);
         String? reason;
         var wait = const Duration(minutes: 2);
         if (_busy || _capturing) {
           reason = 'another operation is running';
           wait = const Duration(minutes: 1);
-        } else if (eligible != null && now.isBefore(eligible)) {
-          reason = 'staged rollout, server first (~1h)';
-          final until = eligible.difference(now);
-          wait = until > const Duration(minutes: 15)
-              ? const Duration(minutes: 15)
-              : until + const Duration(seconds: 5);
         } else if (_foregroundFullscreen) {
           reason = 'fullscreen app in foreground';
         } else if (inQuietRestartWindow(now)) {
@@ -1007,7 +974,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             'https://github.com/shawnrodis/UtilityCloset/releases/latest',
       };
       setState(() => _updateInfo = info);
-      // Manual: bypasses staged-rollout and quiet gates.
+      // Manual: bypasses the quiet gates.
       await _downloadAndInstallUpdate(explicitInfo: info, auto: false);
     } catch (e) {
       _logLine('ERROR: could not prepare reinstall: $e');

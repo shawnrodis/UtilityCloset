@@ -61,19 +61,6 @@ void main() {
     expect(inQuietRestartWindow(DateTime.utc(2026, 7, 7, 15, 30)), isFalse);
   });
 
-  test('staged rollout: server first, others ~1h', () {
-    expect(stagedDelayMinutes('fp', 'SERVER-SHAWNR'), 0);
-    final d = stagedDelayMinutes('fp', 'DESKTOP-SHAWNR');
-    expect(d, greaterThanOrEqualTo(60));
-    expect(d, lessThanOrEqualTo(75));
-    // Stable per machine+asset.
-    expect(stagedDelayMinutes('fp', 'DESKTOP-SHAWNR'), d);
-    final at = stagedEligibleAt(
-        '2026-12-24T00:00:00Z', 'fp', 'DESKTOP-SHAWNR');
-    expect(at, DateTime.utc(2026, 12, 24).add(Duration(minutes: d)));
-    expect(stagedEligibleAt('junk', 'fp', 'DESKTOP-SHAWNR'), isNull);
-  });
-
   test('uniform fit-to-window scale from window size alone', () {
     // Design size (tallest section) = 100%.
     expect(uiScaleForSize(1040, 915), 1.0);

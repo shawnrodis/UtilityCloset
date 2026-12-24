@@ -51,11 +51,17 @@ new version or same-version patched build downloads, verifies
 with no press needed — hidden in the tray if it was hidden,
 visible if it was visible. The sidebar button still checks
 manually and installs right away. Automatic restarts wait out
-busy operations, a fullscreen app, and Tue–Sat 12:30–21:00 ET,
-and non-server machines wait about an hour after a release so
-the server copy goes first. A failed install rolls back to the
+busy operations, a fullscreen app, and Tue–Sat 12:30–21:00 ET
+(the download still happens during a game; the install waits
+for a safe moment). A failed install rolls back to the
 previous build; the sidebar shows an auto-update status line,
 and after an update a dismissible note shows what changed.
+
+Patched 2026-12-24: removed the staged-rollout wait (non-server
+machines no longer wait about an hour, server copy no longer
+goes first) — updates install as soon as they are found, still
+deferring only for busy operations, a fullscreen app, and
+Tue–Sat 12:30–21:00 ET.
 
 The "Print Screen opens Snipping Tool" toggle is removed,
 hotkey, keyboard hook and all. Your current Windows Print
