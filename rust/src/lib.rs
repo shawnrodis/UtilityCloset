@@ -419,6 +419,24 @@ fn load_config_vec() -> Vec<DriveRow> {
     parse_config_text(&text)
 }
 
+/// Write-then-rename with fsync: a crash or the updater's restart
+/// can never leave a half-written config/state file behind.
+fn atomic_write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
 fn save_config_vec(drives: &[DriveRow]) -> Result<(), String> {
     // Preserve Intended* audit keys across drive-config saves.
     let intended = intended_states();
@@ -428,7 +446,7 @@ fn save_config_vec(drives: &[DriveRow]) -> Result<(), String> {
             text.push_str(&format!("{key}={}\n", if *on { 1 } else { 0 }));
         }
     }
-    std::fs::write(config_path(), text).map_err(|e| e.to_string())
+    atomic_write(&config_path(), &text).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -661,20 +679,49 @@ fn seed_tray_defaults() {}
 
 fn get_states_value() -> serde_json::Value {
     seed_tray_defaults();
+    // Every is_* read spawns reg/powershell; they are independent,
+    // so run them concurrently (startup latency = slowest read,
+    // not the sum of ~11 process spawns). Intended states are
+    // read from the ini once, not once per toggle.
+    let intended = intended_states();
+    let (forced, instant, welcome, tray_all, copilot, copilot_app, classic, start_win, dark, arrows) =
+        std::thread::scope(|scope| {
+            let a = scope.spawn(is_forced_shutdown);
+            let b = scope.spawn(is_instant_close_frozen);
+            let c = scope.spawn(is_welcome_experience_on);
+            let d = scope.spawn(is_show_all_tray_icons);
+            let e = scope.spawn(is_copilot_enabled);
+            let f = scope.spawn(is_copilot_app_installed);
+            let g = scope.spawn(is_classic_context_menu);
+            let h = scope.spawn(is_start_with_windows);
+            let i = scope.spawn(is_dark_mode);
+            let j = scope.spawn(is_hide_shortcut_arrows);
+            (
+                a.join().unwrap_or(false),
+                b.join().unwrap_or(false),
+                c.join().unwrap_or(true),
+                d.join().unwrap_or(false),
+                e.join().unwrap_or(true),
+                f.join().unwrap_or(false),
+                g.join().unwrap_or(false),
+                h.join().unwrap_or(false),
+                i.join().unwrap_or(false),
+                j.join().unwrap_or(false),
+            )
+        });
     serde_json::json!({
-        "forced_shutdown": is_forced_shutdown(),
-        "instant_close_frozen": is_instant_close_frozen(),
-        "welcome_experience_on": is_welcome_experience_on(),
-        "show_all_tray_icons": is_show_all_tray_icons(),
-        "copilot_enabled": is_copilot_enabled(),
-        "copilot_app_installed": is_copilot_app_installed(),
-        "classic_context_menu": is_classic_context_menu(),
-        "start_with_windows": is_start_with_windows(),
-        "close_to_tray": intended_states().get("close_to_tray").copied().unwrap_or(true),
-        "print_screen_snipping": print_screen_snipping_intended(),
-        "hide_shortcut_arrows": is_hide_shortcut_arrows(),
+        "forced_shutdown": forced,
+        "instant_close_frozen": instant,
+        "welcome_experience_on": welcome,
+        "show_all_tray_icons": tray_all,
+        "copilot_enabled": copilot,
+        "copilot_app_installed": copilot_app,
+        "classic_context_menu": classic,
+        "start_with_windows": start_win,
+        "close_to_tray": intended.get("close_to_tray").copied().unwrap_or(true),
+        "hide_shortcut_arrows": arrows,
         "tray_active": TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
-        "dark_mode": is_dark_mode(),
+        "dark_mode": dark,
         "backup_dir": backup_dir().to_string_lossy(),
         "backup_file_path": backup_file_path().to_string_lossy(),
         "computer": computer_name(),
@@ -1636,17 +1683,38 @@ fn apply_tray_promotion(on: bool) -> bool {
     run_ps(&script).is_ok()
 }
 
-/// (total entries, promoted entries) under NotifyIconSettings.
-fn tray_promotion_counts() -> (usize, usize) {
-    let script = "$base = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings'; \
-        $items = @(Get-ChildItem $base -ErrorAction SilentlyContinue); \
-        $promoted = @($items | Where-Object { (Get-ItemProperty $_.PsPath -ErrorAction SilentlyContinue).IsPromoted -eq 1 }); \
-        \"$($items.Count) $($promoted.Count)\"";
-    match run_ps(script) {
-        Ok(t) => {
-            let mut parts = t.split_whitespace().filter_map(|x| x.parse::<usize>().ok());
-            (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+/// Parse `reg query ...\NotifyIconSettings /s /v IsPromoted`
+/// output into (total, promoted).
+fn parse_tray_promotion_counts(text: &str) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut promoted = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("IsPromoted") && t.contains("REG_DWORD") {
+            total += 1;
+            if t.split_whitespace().last().map(|v| v == "0x1" || v == "1").unwrap_or(false) {
+                promoted += 1;
+            }
         }
+    }
+    (total, promoted)
+}
+
+/// (total entries, promoted entries) under NotifyIconSettings.
+/// One reg.exe spawn instead of a PowerShell launch — the tray
+/// watcher runs this every minute for as long as the app lives.
+fn tray_promotion_counts() -> (usize, usize) {
+    match new_cmd("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\NotifyIconSettings",
+            "/s",
+            "/v",
+            "IsPromoted",
+        ])
+        .output()
+    {
+        Ok(o) => parse_tray_promotion_counts(&String::from_utf8_lossy(&o.stdout)),
         Err(_) => (0, 0),
     }
 }
@@ -1735,40 +1803,6 @@ fn apply_classic_context_menu(on: bool) -> bool {
         // Already absent counts as off.
         !is_classic_context_menu() || reg_delete_key(CLASSIC_MENU_KEY)
     }
-}
-
-/// Print Screen -> Snipping Tool, reliably. Two layers:
-/// 1. Windows' own PrintScreenKeyForSnippingEnabled, so the key
-///    opens Snipping Tool even when Utility Closet is not resident.
-/// 2. While resident, a global Print Screen hotkey that launches
-///    ms-screenclip: — that starts a NEW snip session even when
-///    Snipping Tool is already open (the Windows setting alone
-///    can just focus the existing window, which is the
-///    unreliability this exists to fix).
-/// Default OFF (no recorded intent yet) — aggressive hotkey
-/// interception is opt-in. A recorded choice is preserved.
-fn print_screen_snipping_intended() -> bool {
-    intended_states().get("print_screen_snipping").copied().unwrap_or(false)
-}
-fn is_print_screen_registry_on() -> bool {
-    reg_dword(r"HKCU\Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled") == Some(1)
-}
-fn apply_print_screen_snipping(on: bool) -> bool {
-    let reg_ok = reg_add(r"HKCU\Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled", "REG_DWORD", if on { "1" } else { "0" });
-    PRINT_SCREEN_SNIPPING.store(on, std::sync::atomic::Ordering::SeqCst);
-    tray_win::sync_print_screen_hotkey();
-    // Hotkey only matters while resident; if the tray thread is
-    // up, give it a moment to (un)register and verify.
-    if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-        for _ in 0..25 {
-            if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) == on && (!on || PRINT_SCREEN_HOOK.load(std::sync::atomic::Ordering::SeqCst) != 0) { break; }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) != on {
-            return false;
-        }
-    }
-    reg_ok
 }
 
 /// Hide the shortcut arrow overlay: Shell Icons value 29 points
@@ -2143,36 +2177,6 @@ static TRAY_EVENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ORIG_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUBCLASS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PRINT_SCREEN_SNIPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Log lines produced on the tray thread (Print Screen presses,
-/// hotkey registration) waiting for the UI poll to drain them
-/// into the Log page. Capped so a stuck UI can't grow it forever.
-static PENDING_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-fn push_pending_log(line: String) {
-    if let Ok(mut q) = PENDING_LOG.lock() {
-        if q.len() < 200 {
-            q.push(line);
-        }
-    }
-}
-fn drain_pending_log() -> Vec<String> {
-    PENDING_LOG.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
-}
-static PRINT_SCREEN_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PRINT_SCREEN_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static LAST_PRINT_SCREEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// True once per physical press: the low-level hook and the
-/// registered hotkey can both fire for one press, and Windows'
-/// own Print Screen snipping can swallow the hotkey entirely
-/// (registered OK, WM_HOTKEY never arrives) — which is why
-/// presses went unlogged. Dedupe within 900 ms.
-fn claim_print_screen_press() -> bool {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    let last = LAST_PRINT_SCREEN_MS.load(std::sync::atomic::Ordering::SeqCst);
-    if now.saturating_sub(last) < 900 { return false; }
-    LAST_PRINT_SCREEN_MS.store(now, std::sync::atomic::Ordering::SeqCst);
-    true
-}
 static TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// X reaches the window as WM_SYSCOMMAND/SC_CLOSE first; only
@@ -2294,183 +2298,16 @@ mod tray_win {
         fn DestroyMenu(menu:Hwnd)->i32;
         fn GetCursorPos(p:*mut Point)->i32;
         fn PostMessageW(h:Hwnd,m:u32,w:usize,l:isize)->i32;
-        fn RegisterHotKey(h:Hwnd,id:i32,modifiers:u32,vk:u32)->i32;
-        fn UnregisterHotKey(h:Hwnd,id:i32)->i32;
         fn IsWindowVisible(h:Hwnd)->i32;
         fn GetForegroundWindow()->Hwnd;
-        fn SetWindowsHookExW(id:i32,proc:unsafe extern "system" fn(i32,usize,isize)->isize,inst:Hwnd,tid:u32)->Hwnd;
-        fn UnhookWindowsHookEx(h:Hwnd)->i32;
-        fn CallNextHookEx(h:Hwnd,code:i32,w:usize,l:isize)->isize;
-        fn GetAsyncKeyState(vk:i32)->i16;
+        fn GetWindowRect(h:Hwnd,r:*mut Rect)->i32;
+        fn MonitorFromWindow(h:Hwnd,flags:u32)->Hwnd;
+        fn GetMonitorInfoW(mon:Hwnd,info:*mut MonitorInfo)->i32;
     }
     #[repr(C)]
-    struct KbdLlHook { vk_code:u32, scan_code:u32, flags:u32, time:u32, extra:usize }
-    /// WH_KEYBOARD_LL: sees Print Screen before Windows' own
-    /// snipping handling swallows it. Plain press only —
-    /// Alt/Win/Ctrl combos pass through untouched. Returning 1
-    /// suppresses the key so Windows does not also open its
-    /// own snip on top of ours.
-    unsafe extern "system" fn keyboard_hook(code:i32,w:usize,l:isize)->isize{
-        if code>=0 && (w==0x0100 || w==0x0104) { // WM_KEYDOWN / WM_SYSKEYDOWN
-            let kb=&*(l as *const KbdLlHook);
-            if kb.vk_code==0x2C && PRINT_SCREEN_SNIPPING.load(Ordering::SeqCst) {
-                let held=|vk:i32| GetAsyncKeyState(vk)<0;
-                if held(0x12)||held(0x5B)||held(0x5C)||held(0x11) {
-                    push_pending_log("Print Screen pressed with Alt/Win/Ctrl — left to Windows (not intercepted).".into());
-                } else {
-                    if claim_print_screen_press() { launch_new_snip_logged(); }
-                    return 1;
-                }
-            }
-        }
-        CallNextHookEx(std::ptr::null_mut(),code,w,l)
-    }
-    #[link(name="shell32")]
-    extern "system" {
-        fn Shell_NotifyIconW(msg:u32,data:*mut NotifyIconDataW)->i32;
-        fn ExtractIconExW(file:*const u16,index:i32,large:*mut Hwnd,small:*mut Hwnd,count:u32)->u32;
-        fn ShellExecuteW(h:Hwnd,op:*const u16,file:*const u16,params:*const u16,dir:*const u16,show:i32)->Hwnd;
-    }
-    #[link(name="kernel32")]
-    extern "system" {
-        fn GetModuleHandleW(name:*const u16)->Hwnd;
-        fn CreateMutexW(attrs:*const core::ffi::c_void,initial:i32,name:*const u16)->Hwnd;
-        fn GetLastError()->u32;
-        fn SetLastError(code:u32);
-        fn GetCurrentProcessId()->u32;
-        fn OpenProcess(access:u32,inherit:i32,pid:u32)->Hwnd;
-        fn QueryFullProcessImageNameW(h:Hwnd,flags:u32,buf:*mut u16,size:*mut u32)->i32;
-        fn CloseHandle(h:Hwnd)->i32;
-    }
-    fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
-    const WM_TRAY:u32=0x8000+1;
-    const WM_SYNC_HOTKEY:u32=0x8000+2;
-    const HOTKEY_ID:i32=1;
-    /// (Un)register the Print Screen hotkey on the tray thread
-    /// (hotkeys belong to the registering thread's message loop).
-    unsafe fn sync_hotkey(h:Hwnd){
-        if PRINT_SCREEN_SNIPPING.load(Ordering::SeqCst){
-            if !PRINT_SCREEN_HOTKEY.load(Ordering::SeqCst){
-                // MOD_NOREPEAT (0x4000), VK_SNAPSHOT (0x2C).
-                SetLastError(0);
-                let ok=RegisterHotKey(h,HOTKEY_ID,0x4000,0x2C)!=0;
-                PRINT_SCREEN_HOTKEY.store(ok,Ordering::SeqCst);
-                if ok{
-                    push_pending_log("Print Screen hotkey registered (aggressive new-snip mode).".into());
-                }else{
-                    push_pending_log(format!("ERROR: Print Screen hotkey registration failed (error {}) — keyboard hook still covers presses; will keep retrying.",GetLastError()));
-                }
-            }
-            if PRINT_SCREEN_HOOK.load(Ordering::SeqCst)==0{
-                let hook=SetWindowsHookExW(13,keyboard_hook,GetModuleHandleW(std::ptr::null()),0);
-                PRINT_SCREEN_HOOK.store(hook as usize,Ordering::SeqCst);
-                if hook.is_null(){
-                    push_pending_log(format!("ERROR: Print Screen keyboard hook failed (error {}) — presses may not be logged if Windows swallows the hotkey.",GetLastError()));
-                }else{
-                    push_pending_log("Print Screen keyboard hook installed — every press will be logged.".into());
-                }
-            }
-        } else {
-            let hook=PRINT_SCREEN_HOOK.swap(0,Ordering::SeqCst);
-            if hook!=0{ UnhookWindowsHookEx(hook as Hwnd); }
-            if PRINT_SCREEN_HOTKEY.swap(false,Ordering::SeqCst){
-                UnregisterHotKey(h,HOTKEY_ID);
-                push_pending_log("Print Screen hotkey unregistered (toggle off).".into());
-            }
-        }
-    }
-    pub fn sync_print_screen_hotkey(){
-        let h=TRAY_HWND.load(Ordering::SeqCst);
-        if h!=0{ unsafe{ PostMessageW(h as Hwnd,WM_SYNC_HOTKEY,0,0); } }
-    }
-    /// Visible top-level windows owned by Snipping Tool /
-    /// ScreenClippingHost, as (hwnd, title). Process image name
-    /// is the reliable identifier — titles/classes vary.
-    unsafe fn snipping_windows()->Vec<(usize,String)>{
-        unsafe extern "system" fn cb(h:Hwnd,param:isize)->i32{
-            if IsWindowVisible(h)==0{return 1;}
-            let mut pid:u32=0;
-            GetWindowThreadProcessId(h,&mut pid);
-            if pid==0||pid==GetCurrentProcessId(){return 1;}
-            // PROCESS_QUERY_LIMITED_INFORMATION (0x1000).
-            let proc=OpenProcess(0x1000,0,pid);
-            if proc.is_null(){return 1;}
-            let mut buf=[0u16;512];
-            let mut size=512u32;
-            let ok=QueryFullProcessImageNameW(proc,0,buf.as_mut_ptr(),&mut size);
-            CloseHandle(proc);
-            if ok==0{return 1;}
-            let path=String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
-            if path.ends_with("snippingtool.exe")||path.ends_with("screenclippinghost.exe"){
-                let out=&mut *(param as *mut Vec<(usize,String)>);
-                out.push((h as usize,window_text(h,false)));
-            }
-            1
-        }
-        let mut out:Vec<(usize,String)>=Vec::new();
-        EnumWindows(cb,&mut out as *mut _ as isize);
-        out
-    }
-    /// Wait for a snip window that is new since `before`, or a
-    /// pre-existing one taking foreground (already-active snip).
-    unsafe fn wait_for_snip(before:&[(usize,String)],timeout_ms:u64)->Option<String>{
-        let start=std::time::Instant::now();
-        loop{
-            let now=snipping_windows();
-            for (hwnd,title) in &now{
-                if !before.iter().any(|(b,_)|b==hwnd){
-                    return Some(format!("new snip window '{}' after {} ms",if title.is_empty(){"(untitled overlay)"}else{title},start.elapsed().as_millis()));
-                }
-            }
-            let fg=GetForegroundWindow() as usize;
-            if let Some((_,title))=now.iter().find(|(hwnd,_)|*hwnd==fg){
-                return Some(format!("Snipping Tool window '{}' in foreground after {} ms",if title.is_empty(){"(untitled overlay)"}else{title},start.elapsed().as_millis()));
-            }
-            if start.elapsed().as_millis() as u64>=timeout_ms{return None;}
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    /// Every press is logged, each launch attempt is logged, and
-    /// success is only claimed when a snip window is actually
-    /// seen. Attempts escalate until one lands:
-    /// ms-screenclip: -> explorer ms-screenclip: -> snippingtool /clip.
-    fn launch_new_snip_logged(){
-        std::thread::spawn(||unsafe{
-            push_pending_log("Print Screen pressed — starting a new snip…".into());
-            let before=snipping_windows();
-            if !before.is_empty(){
-                push_pending_log(format!("Print Screen: Snipping Tool already has {} visible window(s); a fresh session is still being forced.",before.len()));
-            }
-            // Attempt 1: protocol handler (fresh session even if open).
-            let r=ShellExecuteW(std::ptr::null_mut(),wide("open").as_ptr(),wide("ms-screenclip:").as_ptr(),std::ptr::null(),std::ptr::null(),1);
-            push_pending_log(format!("Print Screen: launched ms-screenclip: (ShellExecute result {}).",r as usize));
-            if let Some(how)=wait_for_snip(&before,1500){
-                push_pending_log(format!("Print Screen: Snipping Tool opened — {how}."));
-                return;
-            }
-            push_pending_log("Print Screen: no snip window seen after ms-screenclip: — retrying via Explorer…".into());
-            // Attempt 2: same protocol through Explorer.
-            match new_cmd("explorer.exe").arg("ms-screenclip:").spawn(){
-                Ok(_)=>push_pending_log("Print Screen: launched explorer.exe ms-screenclip:.".into()),
-                Err(e)=>push_pending_log(format!("ERROR: Print Screen: explorer.exe launch failed: {e}")),
-            }
-            if let Some(how)=wait_for_snip(&before,1500){
-                push_pending_log(format!("Print Screen: Snipping Tool opened — {how}."));
-                return;
-            }
-            push_pending_log("Print Screen: still no snip window — retrying with snippingtool.exe /clip…".into());
-            // Attempt 3: the exe directly, /clip = new snip.
-            match new_cmd("snippingtool.exe").arg("/clip").spawn(){
-                Ok(_)=>push_pending_log("Print Screen: launched snippingtool.exe /clip.".into()),
-                Err(e)=>push_pending_log(format!("ERROR: Print Screen: snippingtool.exe launch failed: {e}")),
-            }
-            if let Some(how)=wait_for_snip(&before,2500){
-                push_pending_log(format!("Print Screen: Snipping Tool opened — {how}."));
-                return;
-            }
-            push_pending_log("ERROR: Print Screen pressed but Snipping Tool did not open after 3 attempts (ms-screenclip:, Explorer, snippingtool.exe /clip). Copy this log if it keeps happening.".into());
-        });
-    }
+    struct Rect { left:i32, top:i32, right:i32, bottom:i32 }
+    #[repr(C)]
+    struct MonitorInfo { cb_size:u32, monitor:Rect, work:Rect, flags:u32 }
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
         if should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst)){
             ShowWindow(h,0); return 0;
@@ -2548,15 +2385,6 @@ mod tray_win {
         TRAY_EVENT.store(1,Ordering::SeqCst);
     }
     unsafe extern "system" fn tray_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
-        if m==0x0312 && w as i32==HOTKEY_ID{ // WM_HOTKEY
-            if claim_print_screen_press() { launch_new_snip_logged(); }
-            else { push_pending_log("Print Screen hotkey also fired for the same press (already handled by keyboard hook).".into()); }
-            return 0;
-        }
-        if m==WM_SYNC_HOTKEY{
-            sync_hotkey(h);
-            return 0;
-        }
         if m==WM_TRAY{
             let ev=(l as u32)&0xffff;
             if ev==0x0205 { // WM_RBUTTONUP
@@ -2598,8 +2426,6 @@ mod tray_win {
             let hwnd=CreateWindowExW(0,cls.as_ptr(),wide("Utility Closet Tray").as_ptr(),0,0,0,0,0,(-3isize) as Hwnd,std::ptr::null_mut(),GetModuleHandleW(std::ptr::null()),std::ptr::null_mut());
             if hwnd.is_null(){ TRAY_ACTIVE.store(false,Ordering::SeqCst); return; }
             TRAY_HWND.store(hwnd as usize,Ordering::SeqCst);
-            PRINT_SCREEN_SNIPPING.store(print_screen_snipping_intended(),Ordering::SeqCst);
-            sync_hotkey(hwnd);
             let mut icon:Hwnd=std::ptr::null_mut();
             ExtractIconExW(wide(&current_exe_path()).as_ptr(),0,std::ptr::null_mut(),&mut icon,1);
             let mut data:NotifyIconDataW=std::mem::zeroed();
@@ -2616,6 +2442,37 @@ mod tray_win {
         subclassed
     }
     pub fn hide_main(){ unsafe{ let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd; if !h.is_null(){ShowWindow(h,0);} } }
+    /// Is the main window actually visible (not hidden to tray)?
+    /// The updater relaunches with --tray only when it was hidden,
+    /// so an update never pops a tray-resident copy into view.
+    pub fn window_visible()->bool{
+        let h=MAIN_HWND.load(Ordering::SeqCst) as Hwnd;
+        if h.is_null(){ return true; }
+        unsafe{ IsWindowVisible(h)!=0 }
+    }
+    /// Is another app fullscreen in the foreground (game/video)?
+    /// Automatic restart defers while it is, so an update never
+    /// steals focus mid-session. Desktop/taskbar/own window and
+    /// ordinary maximized windows do not count: the foreground
+    /// rect must cover its whole monitor.
+    pub fn foreground_fullscreen()->bool{
+        unsafe{
+            let fg=GetForegroundWindow();
+            if fg.is_null() || fg as usize==MAIN_HWND.load(Ordering::SeqCst){ return false; }
+            let cls=window_text(fg,true);
+            if cls=="Progman" || cls=="WorkerW" || cls=="Shell_TrayWnd" { return false; }
+            let mut r=Rect{left:0,top:0,right:0,bottom:0};
+            if GetWindowRect(fg,&mut r)==0{ return false; }
+            let mon=MonitorFromWindow(fg,2); // MONITOR_DEFAULTTONEAREST
+            if mon.is_null(){ return false; }
+            let mut info=MonitorInfo{cb_size:std::mem::size_of::<MonitorInfo>() as u32,
+                monitor:Rect{left:0,top:0,right:0,bottom:0},
+                work:Rect{left:0,top:0,right:0,bottom:0},flags:0};
+            if GetMonitorInfoW(mon,&mut info)==0{ return false; }
+            let m=&info.monitor;
+            r.left<=m.left && r.top<=m.top && r.right>=m.right && r.bottom>=m.bottom
+        }
+    }
     /// Claim the single-instance mutex. Returns true when this
     /// process is the one instance and should start normally.
     /// The mutex handle is deliberately never closed: it is held
@@ -2654,11 +2511,17 @@ mod tray_win {
     pub fn start(_c:bool,_h:bool)->bool{false}
     pub fn ensure_subclass()->bool{false}
     pub fn hide_main(){}
+    pub fn window_visible()->bool{true}
+    pub fn foreground_fullscreen()->bool{false}
     pub fn claim_single_instance(_tray:bool)->bool{true}
-    pub fn sync_print_screen_hotkey(){}
 }
 
-const INTENDED_KEYS: [(&str, &str); 10] = [
+// The Print Screen snipping toggle was removed in v1.2.6: its
+// IntendedPrintScreenSnipping ini key is ignored here and drops
+// out on the next config save, and the Windows
+// PrintScreenKeyForSnippingEnabled registry value is left
+// exactly as it was (change it in Windows Settings if wanted).
+const INTENDED_KEYS: [(&str, &str); 9] = [
     ("forced_shutdown", "IntendedForcedShutdown"),
     ("instant_close_frozen", "IntendedInstantCloseFrozen"),
     ("welcome_experience_on", "IntendedWelcomeExperience"),
@@ -2667,7 +2530,6 @@ const INTENDED_KEYS: [(&str, &str); 10] = [
     ("classic_context_menu", "IntendedClassicContextMenu"),
     ("start_with_windows", "IntendedStartWithWindows"),
     ("close_to_tray", "IntendedCloseToTray"),
-    ("print_screen_snipping", "IntendedPrintScreenSnipping"),
     ("hide_shortcut_arrows", "IntendedHideShortcutArrows"),
 ];
 
@@ -2700,7 +2562,7 @@ fn record_intended(updates: &[(&str, bool)]) {
             text.push_str(&format!("{key}={}\n", if *on { 1 } else { 0 }));
         }
     }
-    let _ = std::fs::write(config_path(), text);
+    let _ = atomic_write(&config_path(), &text);
 }
 
 fn reg_dword(key: &str, name: &str) -> Option<u32> {
@@ -2794,14 +2656,13 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
     let classic = want("classic_context_menu", false);
     let start_win = want("start_with_windows", true);
     let close_tray = want("close_to_tray", true);
-    let print_screen = want("print_screen_snipping", false);
     let hide_arrows = want("hide_shortcut_arrows", false);
     record_intended(&[
         ("forced_shutdown", forced), ("instant_close_frozen", instant),
         ("welcome_experience_on", welcome), ("show_all_tray_icons", tray),
         ("copilot_enabled", copilot), ("classic_context_menu", classic),
         ("start_with_windows", start_win), ("close_to_tray", close_tray),
-        ("print_screen_snipping", print_screen), ("hide_shortcut_arrows", hide_arrows),
+        ("hide_shortcut_arrows", hide_arrows),
     ]);
 
     // Forced + instant share the Desktop timeouts; expected values
@@ -2887,17 +2748,11 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
         check("Close intercept", !close_tray || SUBCLASS_OK.load(std::sync::atomic::Ordering::SeqCst),
             if SUBCLASS_OK.load(std::sync::atomic::Ordering::SeqCst) { "Close intercept installed on the main window".into() } else { "Close intercept NOT installed — X will quit".into() }),
     ]);
-    let print_item = audit_item("print_screen_snipping", "Print Screen opens Snipping Tool", print_screen, is_print_screen_registry_on(), vec![
-        check("PrintScreenKeyForSnippingEnabled", is_print_screen_registry_on() == print_screen,
-            format!("PrintScreenKeyForSnippingEnabled = {} (expected {})", if is_print_screen_registry_on() { "1" } else { "0 or missing" }, if print_screen { "1" } else { "0" })),
-        check("Resident hotkey", !print_screen || (PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) && PRINT_SCREEN_HOOK.load(std::sync::atomic::Ordering::SeqCst)!=0) || PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst),
-            if PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst) { "Print Screen hotkey registered (new snip even if Snipping Tool is open)".into() } else { "Hotkey not registered this session — Windows setting still applies".into() }),
-    ]);
     let arrows_item = audit_item("hide_shortcut_arrows", "Hide shortcut arrows", hide_arrows, is_hide_shortcut_arrows(), vec![
         check("Shell Icons 29", is_hide_shortcut_arrows() == hide_arrows,
             format!("Shell Icons\\29 = {} (expected {})", reg_sz(SHELL_ICONS_KEY, "29").unwrap_or_else(|| "missing".into()), if hide_arrows { BLANK_ICON } else { "missing" })),
     ]);
-    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item, start_item, close_item, print_item, arrows_item];
+    let items = vec![forced_item, instant_item, welcome_item, tray_item, copilot_item, classic_item, start_item, close_item, arrows_item];
     let drifted: Vec<String> = items.iter()
         .filter(|i| i["ok"].as_bool() != Some(true))
         .filter_map(|i| i["id"].as_str().map(|s| s.to_string()))
@@ -2918,7 +2773,7 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     let copilot_before = before["copilot_enabled"].as_bool().unwrap_or(true);
     let classic_before = before["classic_context_menu"].as_bool().unwrap_or(false);
     log.push(
-        "Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF, Print Screen snipping OFF, shortcut arrows shown.".to_string(),
+        "Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF, shortcut arrows shown.".to_string(),
     );
     if apply_forced_shutdown(false) {
         // Forced OFF resets HungAppTimeout to 5000, so instant close
@@ -2960,9 +2815,6 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     }
     let _ = apply_start_with_windows(false);
     apply_close_to_tray(false);
-    if apply_print_screen_snipping(false) {
-        log.push("Print Screen snipping reset to OFF.".to_string());
-    }
     if apply_hide_shortcut_arrows(false) {
         log.push("Shortcut arrows restored (Windows default).".to_string());
     }
@@ -2971,7 +2823,7 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
         ("welcome_experience_on", true), ("show_all_tray_icons", false),
         ("copilot_enabled", true), ("classic_context_menu", false),
         ("start_with_windows", false), ("close_to_tray", false),
-        ("print_screen_snipping", false), ("hide_shortcut_arrows", false),
+        ("hide_shortcut_arrows", false),
     ]);
     let states = get_states_value();
     let explorer_restart_needed = tray_before != states["show_all_tray_icons"].as_bool().unwrap_or(false)
@@ -3030,8 +2882,28 @@ fn fingerprint_version(fingerprint: &str) -> Option<String> {
 struct UpdateState {
     #[serde(default)]
     installed_fingerprint: String,
+    /// Legacy (pre-1.2.6 banner dismissal). Kept so old state files
+    /// still parse; it no longer blocks automatic updates.
     #[serde(default)]
     dismissed_fingerprint: String,
+    /// Update recorded just before the installer runs. Promoted to
+    /// installed_fingerprint only once the new build is proven to
+    /// be the one running (see reconcile_update_state).
+    #[serde(default)]
+    pending_fingerprint: String,
+    #[serde(default)]
+    pending_version: String,
+    #[serde(default)]
+    pending_notes: String,
+    /// version.txt marker of the build being replaced, so a
+    /// same-version patch install can be proven (marker changed)
+    /// and a cancelled manual install cannot fake it.
+    #[serde(default)]
+    pending_old_marker: String,
+    #[serde(default)]
+    changelog_dismissed_fingerprint: String,
+    #[serde(default)]
+    last_result: String,
 }
 
 fn update_state_path() -> PathBuf {
@@ -3056,7 +2928,7 @@ fn save_update_state_to(path: &std::path::Path, state: &UpdateState) -> bool {
         let _ = std::fs::create_dir_all(dir);
     }
     serde_json::to_string(state)
-        .map(|t| std::fs::write(path, t).is_ok())
+        .map(|t| atomic_write(path, &t).is_ok())
         .unwrap_or(false)
 }
 
@@ -3071,41 +2943,106 @@ fn needs_baseline(current: &str, latest: &str, installed_fingerprint: &str) -> b
             .unwrap_or(true)
 }
 
-/// Pure decision: "available" | "patch_available" | "dismissed" |
-/// "up_to_date" | "older". Never offers a downgrade. Silent checks
-/// respect a per-asset dismissal; manual checks ignore it.
+/// Pure decision: "available" | "patch_available" | "up_to_date" |
+/// "older". Never offers a downgrade. A dismissed banner never
+/// blocks an automatic update (pre-1.2.6 dismissals included);
+/// only the post-update changelog note is dismissible.
 fn update_decision(
     current: &str,
     latest: &str,
     fingerprint: &str,
     state: &UpdateState,
-    manual: bool,
 ) -> &'static str {
-    let dismissed = !manual
-        && !fingerprint.is_empty()
-        && state.dismissed_fingerprint == fingerprint;
     if parse_ver(latest) > parse_ver(current) {
-        if dismissed { "dismissed" } else { "available" }
+        "available"
     } else if parse_ver(latest) < parse_ver(current) {
         "older"
     } else if !state.installed_fingerprint.is_empty()
         && state.installed_fingerprint != fingerprint
     {
-        if dismissed { "dismissed" } else { "patch_available" }
+        "patch_available"
     } else {
         "up_to_date"
     }
 }
 
-fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value {
-    let failed = || serde_json::json!({ "available": false, "status": "check_failed" });
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent("UtilityCloset-update-check")
-        .build()
+/// The installer's version marker (version.txt beside the exe,
+/// written by the NSIS script: "<version> <date> <time>").
+fn installed_marker() -> String {
+    let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    p.set_file_name("version.txt");
+    std::fs::read_to_string(p).map(|t| t.trim().to_string()).unwrap_or_default()
+}
+
+/// Settle a pending update against the build actually running.
+/// Proof, not hope: the running version must be the pending
+/// version AND the installer marker must have changed (or newly
+/// appeared, updating from a pre-marker build). Only then is the
+/// fingerprint recorded as installed and the changelog armed.
+/// If a different version is running, the install was rolled
+/// back or cancelled — the pending record is dropped and the
+/// fingerprint is NOT recorded. Returns true if state changed.
+fn reconcile_update_state(state: &mut UpdateState, current: &str, marker: &str) -> bool {
+    if state.pending_fingerprint.is_empty() {
+        return false;
+    }
+    let proven = parse_ver(current) == parse_ver(&state.pending_version)
+        && !marker.is_empty()
+        && marker != state.pending_old_marker
+        && parse_ver(marker.split_whitespace().next().unwrap_or("")) == parse_ver(current);
+    if proven {
+        state.installed_fingerprint = state.pending_fingerprint.clone();
+        state.last_result = format!("installed v{}", state.pending_version);
+        // pending_* stay: they carry the changelog note until dismissed.
+        state.pending_old_marker = marker.to_string();
+        true
+    } else if parse_ver(current) != parse_ver(&state.pending_version) {
+        state.last_result = format!(
+            "update to v{} did not take (still on v{current}); rolled back or cancelled",
+            state.pending_version
+        );
+        state.pending_fingerprint.clear();
+        state.pending_version.clear();
+        state.pending_notes.clear();
+        state.pending_old_marker.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// Changelog note to show, if a proven update has not been dismissed.
+fn changelog_value(state: &UpdateState, current: &str) -> serde_json::Value {
+    if !state.pending_fingerprint.is_empty()
+        && state.installed_fingerprint == state.pending_fingerprint
+        && state.changelog_dismissed_fingerprint != state.pending_fingerprint
+        && parse_ver(current) == parse_ver(&state.pending_version)
     {
-        Ok(c) => c,
-        Err(_) => return failed(),
+        serde_json::json!({
+            "version": state.pending_version,
+            "notes": state.pending_notes,
+            "fingerprint": state.pending_fingerprint,
+        })
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+fn check_update_value(current_version: &str, _manual: bool) -> serde_json::Value {
+    let failed = || serde_json::json!({ "available": false, "status": "check_failed" });
+    // One client for the life of the process: periodic checks
+    // reuse the TLS session instead of rebuilding it every time.
+    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
+        std::sync::OnceLock::new();
+    let client = match CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("UtilityCloset-update-check")
+            .build()
+            .ok()
+    }) {
+        Some(c) => c,
+        None => return failed(),
     };
     let v: serde_json::Value = match client
         .get(format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest"))
@@ -3140,13 +3077,16 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
 
     let state_path = update_state_path();
     let mut state = load_update_state_from(&state_path);
+    if reconcile_update_state(&mut state, current_version, &installed_marker()) {
+        save_update_state_to(&state_path, &state);
+    }
     if needs_baseline(current_version, &version, &state.installed_fingerprint) {
         // First check with patch detection (or installed by hand):
         // this build is the baseline; only a later re-upload counts.
         state.installed_fingerprint = fingerprint.clone();
         save_update_state_to(&state_path, &state);
     }
-    let status = update_decision(current_version, &version, &fingerprint, &state, manual);
+    let status = update_decision(current_version, &version, &fingerprint, &state);
     serde_json::json!({
         "available": status == "available" || status == "patch_available",
         "patch": status == "patch_available",
@@ -3160,6 +3100,10 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         "asset_digest": digest,
         "fingerprint": fingerprint,
         "page_url": v["html_url"].as_str().unwrap_or("https://github.com/shawnrodis/UtilityCloset/releases/latest"),
+        "notes": v["body"].as_str().unwrap_or(""),
+        "published_at": v["published_at"].as_str().unwrap_or(""),
+        "changelog": changelog_value(&state, current_version),
+        "last_result": state.last_result,
     })
 }
 
@@ -3169,64 +3113,134 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
 /// a truncated/tampered file must never be launched.
 fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, digest: &str) -> serde_json::Value {
     use sha2::Digest;
+    use std::io::Read;
     let fail = |e: &str| serde_json::json!({ "ok": false, "error": e });
     let actual_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if actual_name != asset_name {
         return fail("Downloaded file name does not match the expected update file.");
     }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    // Size from metadata first: a wrong-size file is rejected
+    // without reading it, and the hash streams in 64 KiB chunks
+    // instead of loading the whole installer into memory.
+    let meta_len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
         Err(e) => return fail(&format!("Could not read the downloaded installer: {e}")),
     };
-    if bytes.len() < 2 || bytes[0] != 0x4D || bytes[1] != 0x5A {
-        return fail("Downloaded file is not a Windows installer (no MZ header).");
-    }
-    if asset_size > 0 && bytes.len() as u64 != asset_size {
+    if asset_size > 0 && meta_len != asset_size {
         return fail("Downloaded installer size does not match the release asset.");
     }
-    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return fail(&format!("Could not read the downloaded installer: {e}")),
+    };
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    let mut head = [0u8; 2];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if total == 0 {
+                    head = [buf[0], if n > 1 { buf[1] } else { 0 }];
+                }
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
+            Err(e) => return fail(&format!("Could not read the downloaded installer: {e}")),
+        }
+    }
+    if total < 2 || head != [0x4D, 0x5A] {
+        return fail("Downloaded file is not a Windows installer (no MZ header).");
+    }
+    if total != meta_len {
+        return fail("Downloaded installer changed size while verifying.");
+    }
+    let sha = format!("{:x}", hasher.finalize());
     let want_sha = digest.trim().strip_prefix("sha256:").unwrap_or(digest.trim());
     if !want_sha.is_empty() && !sha.eq_ignore_ascii_case(want_sha) {
         return fail("Downloaded installer SHA-256 does not match GitHub's digest.");
     }
-    serde_json::json!({ "ok": true, "sha256": sha, "size": bytes.len() })
+    serde_json::json!({ "ok": true, "sha256": sha, "size": total })
 }
 
-/// The helper .bat that outlives the app: wait for the app to exit,
-/// install (silently with NSIS /S, or interactively as the manual
-/// fallback), record the installed asset fingerprint, and relaunch.
-/// If the silent install fails, it falls back to running the
-/// installer interactively instead of leaving the user stranded.
-fn build_update_bat(installer: &str, fingerprint: &str, silent: bool, current_exe: &str) -> String {
+/// The helper .bat that outlives the app: wait for the app to
+/// exit, back up the current install, install (silently with
+/// NSIS /S for automatic updates — never an interactive fallback
+/// nobody asked for; interactively only when the user explicitly
+/// chose the manual installer), prove the new build landed
+/// (installer exit code + exe present + version.txt marker
+/// changed to the expected version), roll back to the backup if
+/// it did not, and relaunch preserving tray-hidden state.
+/// The fingerprint is NOT recorded here: the relaunched app
+/// records it only after reconcile_update_state proves the new
+/// build is the one running.
+fn build_update_bat(
+    installer: &str,
+    silent: bool,
+    current_exe: &str,
+    version: &str,
+    relaunch_tray: bool,
+) -> String {
     let installer = installer.replace('"', "");
     let current_exe = current_exe.replace('"', "");
-    // '|' is cmd's pipe operator — caret-escape it inside the echo.
-    let fp_escaped = fingerprint.replace('"', "").replace('|', "^|");
-    let mut bat = String::from("@echo off\r\ntimeout /t 2 /nobreak >nul\r\n");
-    if silent {
-        bat.push_str(&format!("\"{installer}\" /S\r\n"));
-        bat.push_str("if not errorlevel 1 goto record\r\n");
-        // Manual fallback: wait for the interactive install, then
-        // fall through to recording the fingerprint and relaunching
-        // (same as the silent path) instead of skipping both.
-        bat.push_str(":manual\r\n");
-        bat.push_str(&format!("start /wait \"\" \"{installer}\"\r\n"));
+    let version = version.replace('"', "");
+    let tray_arg = if relaunch_tray { " --tray" } else { "" };
+    let install_cmd = if silent {
+        format!("\"{installer}\" /S\r\n")
     } else {
-        bat.push_str(&format!("start /wait \"\" \"{installer}\"\r\n"));
-    }
-    bat.push_str(":record\r\n");
-    if !fp_escaped.is_empty() {
-        bat.push_str("if not exist \"%APPDATA%\\UtilityCloset\" mkdir \"%APPDATA%\\UtilityCloset\"\r\n");
-        bat.push_str(&format!(
-            ">\"%APPDATA%\\UtilityCloset\\update-state.json\" echo {{\"installed_fingerprint\":\"{fp_escaped}\",\"dismissed_fingerprint\":\"\"}}\r\n"
-        ));
-    }
-    bat.push_str("if exist \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\" (\r\n");
-    bat.push_str("  start \"\" \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\"\r\n");
-    bat.push_str(") else (\r\n");
-    bat.push_str(&format!("  start \"\" \"{current_exe}\"\r\n"));
-    bat.push_str(")\r\n:done\r\ndel \"%~f0\"\r\n");
-    bat
+        format!("start /wait \"\" \"{installer}\"\r\n")
+    };
+    format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"INSTDIR=%ProgramFiles%\\UtilityCloset\"\r\n\
+         set \"BACKUP=%APPDATA%\\UtilityCloset\\rollback\"\r\n\
+         set \"RESULT=%APPDATA%\\UtilityCloset\\update-result.txt\"\r\n\
+         if not exist \"%APPDATA%\\UtilityCloset\" mkdir \"%APPDATA%\\UtilityCloset\"\r\n\
+         timeout /t 2 /nobreak >nul\r\n\
+         set /a tries=0\r\n\
+         :waitloop\r\n\
+         tasklist /FI \"IMAGENAME eq utility_closet_flutter.exe\" 2>nul | find /I \"utility_closet_flutter.exe\" >nul\r\n\
+         if errorlevel 1 goto backup\r\n\
+         set /a tries+=1\r\n\
+         if %tries% GEQ 30 goto backup\r\n\
+         timeout /t 1 /nobreak >nul\r\n\
+         goto waitloop\r\n\
+         :backup\r\n\
+         set \"OLDMARK=\"\r\n\
+         if exist \"%INSTDIR%\\version.txt\" set /p OLDMARK=<\"%INSTDIR%\\version.txt\"\r\n\
+         if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
+         if exist \"%BACKUP%\" rmdir /s /q \"%BACKUP%\"\r\n\
+         robocopy \"%INSTDIR%\" \"%BACKUP%\" /E /NFL /NDL /NJH /NJS /NP >nul\r\n\
+         )\r\n\
+         {install_cmd}\
+         set RC=%ERRORLEVEL%\r\n\
+         set \"NEWMARK=\"\r\n\
+         if exist \"%INSTDIR%\\version.txt\" set /p NEWMARK=<\"%INSTDIR%\\version.txt\"\r\n\
+         set \"NEWVER=\"\r\n\
+         for /f \"tokens=1\" %%V in (\"%NEWMARK%\") do set \"NEWVER=%%V\"\r\n\
+         if not \"%RC%\"==\"0\" goto rollback\r\n\
+         if not exist \"%INSTDIR%\\utility_closet_flutter.exe\" goto rollback\r\n\
+         if \"%NEWMARK%\"==\"\" goto unproven\r\n\
+         if \"%NEWMARK%\"==\"%OLDMARK%\" goto unproven\r\n\
+         if not \"%NEWVER%\"==\"{version}\" goto unproven\r\n\
+         >\"%RESULT%\" echo installed v{version} (marker %NEWMARK%)\r\n\
+         goto relaunch\r\n\
+         :unproven\r\n\
+         >\"%RESULT%\" echo install not proven (rc=%RC% marker=%NEWMARK%); fingerprint not recorded\r\n\
+         goto relaunch\r\n\
+         :rollback\r\n\
+         >\"%RESULT%\" echo install failed (rc=%RC%); rolling back\r\n\
+         if exist \"%BACKUP%\\utility_closet_flutter.exe\" robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR /NFL /NDL /NJH /NJS /NP >nul\r\n\
+         :relaunch\r\n\
+         if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
+         start \"\" \"%INSTDIR%\\utility_closet_flutter.exe\"{tray_arg}\r\n\
+         ) else (\r\n\
+         start \"\" \"{current_exe}\"{tray_arg}\r\n\
+         )\r\n\
+         del \"%~f0\"\r\n"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3680,14 +3694,6 @@ pub extern "C" fn uc_apply_close_to_tray(input: *const c_char) -> *mut c_char {
         "Failed to change the close-to-tray setting."))
 }
 #[no_mangle]
-pub extern "C" fn uc_apply_print_screen_snipping(input: *const c_char) -> *mut c_char {
-    let on = parse_bool_input(&cstr_to_string(input));
-    json_ptr(apply_toggle_json("print_screen_snipping", on, apply_print_screen_snipping,
-        "Print Screen snipping ON: Print Screen always starts a new Snipping Tool session, even if it is already open.",
-        "Print Screen snipping OFF: Print Screen copies the screen to the clipboard again.",
-        "Failed to change the Print Screen setting — the toggle was left unchanged."))
-}
-#[no_mangle]
 pub extern "C" fn uc_apply_hide_shortcut_arrows(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json("hide_shortcut_arrows", on, apply_hide_shortcut_arrows,
@@ -3715,17 +3721,14 @@ pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
     // replaced, this heals it within one poll (700 ms).
     if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         tray_win::ensure_subclass();
-        // Aggressive Print Screen: if the toggle is on but the
-        // hotkey is not registered (another app grabbed it, or
-        // registration failed at start), keep retrying.
-        if PRINT_SCREEN_SNIPPING.load(std::sync::atomic::Ordering::SeqCst)
-            && (!PRINT_SCREEN_HOTKEY.load(std::sync::atomic::Ordering::SeqCst)
-                || PRINT_SCREEN_HOOK.load(std::sync::atomic::Ordering::SeqCst) == 0) {
-            tray_win::sync_print_screen_hotkey();
-        }
     }
     let ev = TRAY_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst);
-    json_ptr(serde_json::json!({"event": match ev {1=>"open",2=>"quit",_=>""}, "log": drain_pending_log()}))
+    json_ptr(serde_json::json!({
+        "event": match ev {1=>"open",2=>"quit",_=>""},
+        "log": [],
+        "window_visible": tray_win::window_visible(),
+        "foreground_fullscreen": tray_win::foreground_fullscreen(),
+    }))
 }
 #[no_mangle]
 pub extern "C" fn uc_watch_tray(_input: *const c_char) -> *mut c_char {
@@ -3813,6 +3816,8 @@ pub extern "C" fn uc_open_backup_folder(_input: *const c_char) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn uc_dismiss_update(input: *const c_char) -> *mut c_char {
+    // Dismisses the post-update changelog note only. It never
+    // blocks an automatic update.
     let text = cstr_to_string(input);
     let fingerprint = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
@@ -3820,9 +3825,57 @@ pub extern "C" fn uc_dismiss_update(input: *const c_char) -> *mut c_char {
         .unwrap_or_default();
     let path = update_state_path();
     let mut state = load_update_state_from(&path);
-    state.dismissed_fingerprint = fingerprint;
+    state.changelog_dismissed_fingerprint = fingerprint;
     let ok = save_update_state_to(&path, &state);
     json_ptr(serde_json::json!({ "ok": ok }))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_record_pending_update(input: *const c_char) -> *mut c_char {
+    // Called after state is flushed, immediately before the
+    // installer helper launches. Records what is about to be
+    // installed plus the current build's marker, so the next
+    // launch can prove (or refute) that it landed.
+    let text = cstr_to_string(input);
+    let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let path = update_state_path();
+    let mut state = load_update_state_from(&path);
+    state.pending_fingerprint = get("fingerprint");
+    state.pending_version = get("version");
+    state.pending_notes = get("notes");
+    state.pending_old_marker = installed_marker();
+    let ok = save_update_state_to(&path, &state);
+    json_ptr(serde_json::json!({ "ok": ok }))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
+    // Startup diagnostics + changelog: reconcile any pending
+    // update against the running build, then report.
+    let text = cstr_to_string(input);
+    let current = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("current_version").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| APP_VERSION.to_string());
+    let path = update_state_path();
+    let mut state = load_update_state_from(&path);
+    if reconcile_update_state(&mut state, &current, &installed_marker()) {
+        save_update_state_to(&path, &state);
+    }
+    let result_file = update_state_path()
+        .parent()
+        .map(|d| d.join("update-result.txt"))
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default();
+    json_ptr(serde_json::json!({
+        "changelog": changelog_value(&state, &current),
+        "last_result": state.last_result,
+        "helper_result": result_file,
+        "installed_fingerprint": state.installed_fingerprint,
+    }))
 }
 
 #[no_mangle]
@@ -3841,15 +3894,17 @@ pub extern "C" fn uc_verify_download(input: *const c_char) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
-    // Input: {"path": installer, "fingerprint": ..., "silent": bool}
-    // (a bare path string still works, treated as a manual install).
+    // Input: {"path": installer, "fingerprint": ..., "silent": bool,
+    // "version": "1.2.6", "relaunch_tray": bool}
     // Do NOT run the installer directly: it would try to replace the
     // running app exe while it is still locked, and the app exits
-    // immediately after this call. The helper .bat waits 2s (app
-    // fully closed), installs — silently (/S) for Update now, with
-    // an interactive fallback if that fails — records the installed
-    // fingerprint, relaunches the app, and deletes itself. The .bat
-    // survives the app exit because cmd owns it.
+    // immediately after this call. The helper .bat waits for exit,
+    // backs up the install, installs (silently for automatic
+    // updates, with NO interactive fallback; interactively only
+    // for an explicit manual install), proves the new build via
+    // its version marker, rolls back on failure, and relaunches
+    // preserving tray-hidden state. The .bat survives the app
+    // exit because cmd owns it.
     let text = cstr_to_string(input);
     let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let path = v
@@ -3857,14 +3912,15 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| parse_name_input(&text));
-    let fingerprint = v.get("fingerprint").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let silent = v.get("silent").and_then(|x| x.as_bool()).unwrap_or(false);
+    let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let relaunch_tray = v.get("relaunch_tray").and_then(|x| x.as_bool()).unwrap_or(false);
     let current_exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let bat = std::env::temp_dir().join("UtilityCloset-update.bat");
-    let bat_text = build_update_bat(&path, &fingerprint, silent, &current_exe);
-    let ok = std::fs::write(&bat, bat_text).is_ok()
+    let bat_text = build_update_bat(&path, silent, &current_exe, &version, relaunch_tray);
+    let ok = atomic_write(&bat, &bat_text).is_ok()
         && new_cmd("cmd")
             .arg("/C")
             .arg(bat.to_string_lossy().as_ref())
@@ -3927,18 +3983,9 @@ mod tests {
     }
 
     #[test]
-    fn pending_log_drains_once() {
-        let _ = drain_pending_log();
-        push_pending_log("Print Screen pressed".into());
-        push_pending_log("Snipping Tool opened".into());
-        assert_eq!(drain_pending_log().len(), 2);
-        assert!(drain_pending_log().is_empty());
-    }
-
-    #[test]
     fn intended_keys_include_new_toggles() {
-        let m = parse_intended_text("IntendedPrintScreenSnipping=0\nIntendedHideShortcutArrows=1\n");
-        assert_eq!(m.get("print_screen_snipping"), Some(&false));
+        let m = parse_intended_text("IntendedPrintScreenSnipping=1\nIntendedHideShortcutArrows=1\n");
+        assert_eq!(m.get("print_screen_snipping"), None); // removed toggle: orphan key ignored
         assert_eq!(m.get("hide_shortcut_arrows"), Some(&true));
     }
 
@@ -4062,24 +4109,21 @@ mod tests {
         assert_eq!(fp, "UtilityCloset-Setup-v1.2.0.exe|123|2026-12-17T00:00:00Z|sha256:abc");
         assert_eq!(fingerprint_version(&fp).as_deref(), Some("1.2.0"));
         assert_eq!(fingerprint_version("junk"), None);
-        let mut st = UpdateState { installed_fingerprint: fp.clone(), dismissed_fingerprint: String::new() };
+        let mut st = UpdateState { installed_fingerprint: fp.clone(), ..Default::default() };
         // Same version, same asset: up to date. Re-uploaded asset: patch.
-        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false), "up_to_date");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st), "up_to_date");
         let patched = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 124, "2026-12-18T00:00:00Z", "sha256:def");
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
-        // Dismissed per asset: silent check quiet, manual check shows,
-        // a different (newer) asset asks again.
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st), "patch_available");
+        // A pre-1.2.6 dismissal never blocks an automatic update.
         st.dismissed_fingerprint = patched.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "dismissed");
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, true), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st), "patch_available");
         let newer = asset_fingerprint("UtilityCloset-Setup-v1.2.1.exe", 125, "2026-12-19T00:00:00Z", "sha256:ghi");
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st), "available");
         st.dismissed_fingerprint = newer.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "dismissed");
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, true), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st), "available");
         // Never downgrade; numeric version compare.
-        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, true), "older");
-        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st, false), "available");
+        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st), "older");
+        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st), "available");
     }
 
     #[test]
@@ -4116,37 +4160,89 @@ mod tests {
 
     #[test]
     fn update_bat_silent_install_relaunch_and_manual_fallback() {
-        let fp = "UtilityCloset-Setup-v1.2.0.exe|123|2026-12-17T00:00:00Z|sha256:abc";
-        let bat = build_update_bat(r"C:\Temp\UtilityCloset-Setup-v1.2.0.exe", fp, true, r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe");
-        assert!(bat.contains("\"C:\\Temp\\UtilityCloset-Setup-v1.2.0.exe\" /S"), "{bat}");
-        assert!(bat.contains("if not errorlevel 1 goto record"));
-        assert!(bat.contains(":manual"));
-        // Manual fallback waits, then falls through to the
-        // fingerprint write and relaunch instead of skipping them.
-        let manual_at = bat.find(":manual").unwrap();
-        let wait_at = bat.find("start /wait").unwrap();
-        let record_at = bat.find(":record").unwrap();
-        let state_at = bat.find("update-state.json").unwrap();
-        assert!(manual_at < wait_at && wait_at < record_at && record_at < state_at, "{bat}");
-        // Fingerprint pipes caret-escaped so cmd does not pipe the echo.
-        assert!(bat.contains("UtilityCloset-Setup-v1.2.0.exe^|123^|"), "{bat}");
-        assert!(bat.contains("update-state.json"));
-        assert!(bat.contains("start \"\" \"%ProgramFiles%\\UtilityCloset\\utility_closet_flutter.exe\""));
-        let manual = build_update_bat(r"C:\Temp\setup.exe", "", false, r"C:\app.exe");
-        assert!(manual.contains("start /wait \"\" \"C:\\Temp\\setup.exe\""));
-        assert!(!manual.contains("/S"));
-        assert!(!manual.contains("update-state.json"));
+        let bat = build_update_bat(
+            r"C:\Temp\UtilityCloset-Setup-v1.2.6.exe", true,
+            r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe",
+            "1.2.6", true);
+        assert!(bat.contains("\"C:\\Temp\\UtilityCloset-Setup-v1.2.6.exe\" /S"), "{bat}");
+        // Automatic install has NO interactive fallback.
+        assert!(!bat.contains("start /wait"), "{bat}");
+        // Backup before install, rollback on failure, marker proof.
+        assert!(bat.contains("robocopy \"%INSTDIR%\" \"%BACKUP%\""), "{bat}");
+        assert!(bat.contains(":rollback"), "{bat}");
+        assert!(bat.contains("robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR"), "{bat}");
+        assert!(bat.contains("version.txt"), "{bat}");
+        assert!(bat.contains("if not \"%NEWVER%\"==\"1.2.6\" goto unproven"), "{bat}");
+        // Fingerprint is never recorded by the helper.
+        assert!(!bat.contains("update-state.json"), "{bat}");
+        // Tray-hidden state preserved on relaunch.
+        assert!(bat.contains("utility_closet_flutter.exe\" --tray"), "{bat}");
+        let manual = build_update_bat(r"C:\Temp\setup.exe", false, r"C:\app.exe", "1.2.6", false);
+        assert!(manual.contains("start /wait \"\" \"C:\\Temp\\setup.exe\""), "{manual}");
+        assert!(!manual.contains(" /S"), "{manual}");
+        assert!(!manual.contains("--tray"), "{manual}");
+    }
+
+    #[test]
+    fn reconcile_records_fingerprint_only_on_proof() {
+        let mut st = UpdateState {
+            installed_fingerprint: "old".into(),
+            pending_fingerprint: "new".into(),
+            pending_version: "1.2.6".into(),
+            pending_notes: "notes".into(),
+            pending_old_marker: "1.2.5 2026-12-21 01:00".into(),
+            ..Default::default()
+        };
+        // Marker unchanged (cancelled / not installed): no record.
+        assert!(!reconcile_update_state(&mut st, "1.2.6", "1.2.5 2026-12-21 01:00"));
+        assert_eq!(st.installed_fingerprint, "old");
+        // New marker for the running version: proven, recorded,
+        // changelog armed until dismissed.
+        assert!(reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
+        assert_eq!(st.installed_fingerprint, "new");
+        assert_eq!(changelog_value(&st, "1.2.6")["version"], "1.2.6");
+        st.changelog_dismissed_fingerprint = "new".into();
+        assert!(changelog_value(&st, "1.2.6").is_null());
+        // Rolled back: still on the old version, pending dropped,
+        // fingerprint untouched.
+        let mut st2 = UpdateState {
+            installed_fingerprint: "old".into(),
+            pending_fingerprint: "new".into(),
+            pending_version: "1.2.6".into(),
+            ..Default::default()
+        };
+        assert!(reconcile_update_state(&mut st2, "1.2.5", "1.2.5 x"));
+        assert_eq!(st2.installed_fingerprint, "old");
+        assert!(st2.pending_fingerprint.is_empty());
+        assert!(st2.last_result.contains("did not take"));
+    }
+
+    #[test]
+    fn tray_promotion_counts_parse_reg_output() {
+        let text = "HKEY_CURRENT_USER\\...\\NotifyIconSettings\\111\r\n    IsPromoted    REG_DWORD    0x1\r\n\r\nHKEY_CURRENT_USER\\...\\222\r\n    IsPromoted    REG_DWORD    0x0\r\n    ExecutablePath    REG_SZ    C:\\x.exe\r\n";
+        assert_eq!(parse_tray_promotion_counts(text), (2, 1));
+        assert_eq!(parse_tray_promotion_counts(""), (0, 0));
     }
 
     #[test]
     fn update_state_round_trip() {
         let dir = std::env::temp_dir().join(format!("uc-state-test-{}", std::process::id()));
         let path = dir.join("update-state.json");
-        let st = UpdateState { installed_fingerprint: "a|1".into(), dismissed_fingerprint: "b|2".into() };
+        let st = UpdateState { installed_fingerprint: "a|1".into(), dismissed_fingerprint: "b|2".into(),
+            pending_fingerprint: "c|3".into(), pending_version: "1.2.6".into(),
+            pending_notes: "n".into(), pending_old_marker: "m".into(),
+            changelog_dismissed_fingerprint: "d".into(), last_result: "r".into() };
         assert!(save_update_state_to(&path, &st));
         let back = load_update_state_from(&path);
         assert_eq!(back.installed_fingerprint, "a|1");
         assert_eq!(back.dismissed_fingerprint, "b|2");
+        assert_eq!(back.pending_fingerprint, "c|3");
+        assert_eq!(back.pending_notes, "n");
+        // Legacy state files (pre-1.2.6 fields only) still parse.
+        let legacy: UpdateState = serde_json::from_str(
+            "{\"installed_fingerprint\":\"a\",\"dismissed_fingerprint\":\"b\"}").unwrap();
+        assert_eq!(legacy.installed_fingerprint, "a");
+        assert!(legacy.pending_fingerprint.is_empty());
         assert_eq!(load_update_state_from(&dir.join("missing.json")).installed_fingerprint, "");
         let _ = std::fs::remove_dir_all(&dir);
     }

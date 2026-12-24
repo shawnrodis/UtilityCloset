@@ -33,6 +33,47 @@ Future<void> goToTab(WidgetTester tester, String label) async {
 }
 
 void main() {
+  test('update check delay: jittered, exponential backoff capped', () {
+    expect(updateCheckDelay(0, 0.5), const Duration(minutes: 10));
+    expect(updateCheckDelay(0, 0).inMinutes, 8);
+    expect(updateCheckDelay(0, 1).inMinutes, 12);
+    expect(updateCheckDelay(1, 0.5), const Duration(minutes: 10));
+    expect(updateCheckDelay(2, 0.5), const Duration(minutes: 20));
+    expect(updateCheckDelay(3, 0.5), const Duration(minutes: 40));
+    expect(updateCheckDelay(9, 0.5), const Duration(minutes: 60));
+  });
+
+  test('quiet restart window Tue-Sat 12:30-21:00 Eastern', () {
+    // Thu 2026-12-24 17:30 UTC = 12:30 EST: quiet starts.
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 17, 30)), isTrue);
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 17, 29)), isFalse);
+    // 21:00 EST = 02:00 UTC next day: quiet ends.
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 25, 1, 59)), isTrue);
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 25, 2, 0)), isFalse);
+    // Sunday 2026-12-27 midday Eastern: not quiet.
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 27, 18, 0)), isFalse);
+    // Monday 2026-12-28 midday Eastern: not quiet.
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 28, 18, 0)), isFalse);
+    // Saturday 2026-12-26 midday Eastern: quiet.
+    expect(inQuietRestartWindow(DateTime.utc(2026, 12, 26, 18, 0)), isTrue);
+    // Summer DST: Tue 2026-07-07 16:30 UTC = 12:30 EDT.
+    expect(inQuietRestartWindow(DateTime.utc(2026, 7, 7, 16, 30)), isTrue);
+    expect(inQuietRestartWindow(DateTime.utc(2026, 7, 7, 15, 30)), isFalse);
+  });
+
+  test('staged rollout: server first, others ~1h', () {
+    expect(stagedDelayMinutes('fp', 'SERVER-SHAWNR'), 0);
+    final d = stagedDelayMinutes('fp', 'DESKTOP-SHAWNR');
+    expect(d, greaterThanOrEqualTo(60));
+    expect(d, lessThanOrEqualTo(75));
+    // Stable per machine+asset.
+    expect(stagedDelayMinutes('fp', 'DESKTOP-SHAWNR'), d);
+    final at = stagedEligibleAt(
+        '2026-12-24T00:00:00Z', 'fp', 'DESKTOP-SHAWNR');
+    expect(at, DateTime.utc(2026, 12, 24).add(Duration(minutes: d)));
+    expect(stagedEligibleAt('junk', 'fp', 'DESKTOP-SHAWNR'), isNull);
+  });
+
   test('uniform fit-to-window scale from window size alone', () {
     // Design size (tallest section) = 100%.
     expect(uiScaleForSize(1040, 915), 1.0);
@@ -167,7 +208,7 @@ void main() {
     await pumpAt(tester, const Size(2560, 1440));
     await goToTab(tester, 'Windows Annoyances');
     final boxes = find.byType(Switch);
-    expect(boxes, findsNWidgets(10));
+    expect(boxes, findsNWidgets(9));
     final first = tester.getRect(boxes.at(0));
     final tray = tester.getRect(boxes.at(3));
     final startSub = tester.getRect(boxes.at(4));

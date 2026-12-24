@@ -9,7 +9,7 @@
 ; elevation from its embedded manifest, not from a runtime re-launch.
 
 !define APP_NAME "Utility Closet"
-!define APP_VERSION "1.2.5"
+!define APP_VERSION "1.2.6"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/UtilityCloset"
 
@@ -39,6 +39,11 @@ Section "${APP_NAME}" SecApp
   SetOutPath "$INSTDIR"
   File /r "staging\*.*"
   Delete "$INSTDIR\UtilityCloset.exe"
+  ; Build marker the updater uses to prove a new build landed
+  ; (version + compile date/time; a same-version patch changes it).
+  FileOpen $0 "$INSTDIR\version.txt" w
+  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__}"
+  FileClose $0
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\UtilityCloset" "DisplayName" "${APP_NAME}"
@@ -74,6 +79,7 @@ Section "Uninstall"
   Delete "$INSTDIR\UtilityCloset.exe"
   Delete "$INSTDIR\utility_closet_core.dll"
   Delete "$INSTDIR\flutter_windows.dll"
+  Delete "$INSTDIR\version.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\data"
   RMDir "$INSTDIR"

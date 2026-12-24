@@ -22,6 +22,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -32,7 +33,7 @@ import 'package:path/path.dart' as p;
 
 import 'rust_bridge.dart';
 
-const String appVersion = '1.2.5';
+const String appVersion = '1.2.6';
 // Blacker blue theme (mockup 2026-12-21): OLED near-black
 // background/sidebar, charcoal-navy cards a step lighter, cyan accent,
 // grouped cards, pill switches — applied across the whole app.
@@ -60,6 +61,73 @@ double uiScaleForSize(double width, double height) {
   final wScale = width / designWidth;
   final hScale = height / designHeight;
   return (wScale < hScale ? wScale : hScale).clamp(0.38, 2.2);
+}
+
+// --- Automatic updates (fleet standard) ---
+// Checked on opening and periodically while open (including
+// tray-resident); a found update downloads, verifies, installs
+// silently and relaunches with no press. The sidebar button is
+// the manual path and bypasses the staged-rollout and
+// quiet-restart gates (never the busy gate).
+
+/// Next periodic check: ~10 min after success, exponential
+/// backoff 10/20/40/60 min after failures, ±20% jitter either way
+/// so a fleet of installs never checks in lockstep.
+Duration updateCheckDelay(int failures, double jitter01) {
+  final baseMin = failures <= 0
+      ? 10
+      : (10 << (failures - 1)).clamp(10, 60);
+  final factor = 0.8 + 0.4 * jitter01.clamp(0.0, 1.0);
+  return Duration(seconds: (baseMin * 60 * factor).round());
+}
+
+DateTime _nthSundayUtc(int year, int month, int n, int hourUtc) {
+  final first = DateTime.utc(year, month, 1);
+  final add = (7 - first.weekday) % 7;
+  return DateTime.utc(year, month, 1 + add + (n - 1) * 7, hourUtc);
+}
+
+/// US Eastern wall time for a UTC instant (DST: second Sunday of
+/// March 07:00 UTC to first Sunday of November 06:00 UTC).
+DateTime easternTime(DateTime utc) {
+  final u = utc.toUtc();
+  final dstStart = _nthSundayUtc(u.year, 3, 2, 7);
+  final dstEnd = _nthSundayUtc(u.year, 11, 1, 6);
+  final dst = !u.isBefore(dstStart) && u.isBefore(dstEnd);
+  return u.add(Duration(hours: dst ? -4 : -5));
+}
+
+/// Quiet restart window: Tue-Sat 12:30-21:00 Eastern (work
+/// hours). Automatic restart defers; download/verify may finish
+/// and stage. Manual installs bypass this.
+bool inQuietRestartWindow(DateTime nowUtc) {
+  final et = easternTime(nowUtc);
+  if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
+    return false;
+  }
+  final mins = et.hour * 60 + et.minute;
+  return mins >= 12 * 60 + 30 && mins < 21 * 60;
+}
+
+/// Staged rollout: the server copy updates first; every other
+/// machine waits ~1h after the asset lands (plus a stable
+/// 0-15 min per-machine spread) so a bad build is caught on the
+/// server before it reaches the main PC.
+int stagedDelayMinutes(String fingerprint, String hostname) {
+  if (hostname.toUpperCase().contains('SERVER')) return 0;
+  var hash = 0;
+  for (final c in '$fingerprint|$hostname'.codeUnits) {
+    hash = (hash * 31 + c) & 0x7fffffff;
+  }
+  return 60 + hash % 16;
+}
+
+DateTime? stagedEligibleAt(
+    String assetUpdatedAt, String fingerprint, String hostname) {
+  final t = DateTime.tryParse(assetUpdatedAt);
+  if (t == null) return null;
+  return t.toUtc().add(
+      Duration(minutes: stagedDelayMinutes(fingerprint, hostname)));
 }
 
 bool startMinimizedToTray = false;
@@ -251,17 +319,30 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _classicMenu = false;
   bool _startWithWindows = false;
   bool _closeToTray = false;
-  bool _printScreenSnipping = false;
   bool _hideShortcutArrows = false;
   Timer? _trayPoll;
   Timer? _watchTimer;
   String _backupPath = '';
   String _log = '';
-  String _updateStatus = '';
+  // Diagnostics status line: always present in the sidebar.
+  String _updateStatus = 'Auto-update: on';
   Map<String, dynamic>? _updateInfo;
-  bool _updateDismissed = false;
   bool _updateDownloading = false;
   double _updateProgress = 0;
+  Timer? _updateTimer;
+  Timer? _deferTimer;
+  int _updateFailures = 0;
+  bool _updateChecking = false;
+  bool _manualInstallPending = false;
+  bool _windowVisible = true;
+  bool _foregroundFullscreen = false;
+  String _computerName = '';
+  Map<String, dynamic>? _changelog;
+  String _stagedInstaller = '';
+  String _stagedFingerprint = '';
+  String _lastDeferReason = '';
+  DateTime? _lastCheckAt;
+  final _rng = Random();
   // Manual fallback after a failed download/verify/launch: the
   // downloaded installer (if any) and the releases page stay one
   // click away instead of stranding the user.
@@ -290,11 +371,22 @@ class _ClosetHomeState extends State<ClosetHome> {
     return '${p(n.hour)}:${p(n.minute)}:${p(n.second)}';
   }
 
-  void _logLine(String msg) {
+  void _logLine(String msg) => _logLines([msg]);
+
+  // Batched: one setState for a whole batch of lines instead of
+  // one full rebuild per line.
+  void _logLines(dynamic logs) {
+    if (logs is! List) return;
+    final lines = [
+      for (final l in logs)
+        if (l.toString().isNotEmpty) l.toString()
+    ];
+    if (lines.isEmpty) return;
     final wasNearBottom = !_logScroll.hasClients ||
         _logScroll.position.maxScrollExtent - _logScroll.offset < 120;
+    final ts = _ts();
     setState(() {
-      _log += '[${_ts()}] $msg\n';
+      _log += lines.map((l) => '[$ts] $l\n').join();
       if (_log.length > 49152) {
         final cut = _log.length - 32768;
         final pos = _log.indexOf('\n', cut);
@@ -309,15 +401,6 @@ class _ClosetHomeState extends State<ClosetHome> {
           _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
         }
       });
-    }
-  }
-
-  void _logLines(dynamic logs) {
-    if (logs is List) {
-      for (final l in logs) {
-        final s = l.toString();
-        if (s.isNotEmpty) _logLine(s);
-      }
     }
   }
 
@@ -337,9 +420,10 @@ class _ClosetHomeState extends State<ClosetHome> {
         _classicMenu = states['classic_context_menu'] == true;
         _startWithWindows = states['start_with_windows'] == true;
         _closeToTray = states['close_to_tray'] == true;
-        _printScreenSnipping = states['print_screen_snipping'] == true;
         _hideShortcutArrows = states['hide_shortcut_arrows'] == true;
         _backupPath = (states['backup_file_path'] ?? '').toString();
+        _computerName = (states['computer'] ?? '').toString();
+        _windowVisible = !startMinimizedToTray;
         _drives = drives;
       });
       // Auto-detect on launch, like egui: drives/locations this PC
@@ -369,11 +453,11 @@ class _ClosetHomeState extends State<ClosetHome> {
       }
       _logLine('Utility Closet started (running as Administrator).');
       await _initTray();
+      await _loadChangelog();
+      // Check on opening, then periodically while open (tray
+      // resident included) with jitter/backoff — see
+      // _scheduleNextCheck. A found update installs itself.
       _checkUpdates(silent: true);
-      // Tray app runs for days: re-check periodically so patched
-      // builds are noticed without a restart.
-      Timer.periodic(const Duration(minutes: 10),
-          (_) => _checkUpdates(silent: true));
     } catch (e) {
       _logLine('Startup failed: $e');
     }
@@ -392,14 +476,30 @@ class _ClosetHomeState extends State<ClosetHome> {
       _logLine('ERROR: tray icon failed to start: $e');
     }
     _trayPoll?.cancel();
-    _trayPoll = Timer.periodic(const Duration(milliseconds: 700), (_) async {
+    // Synchronous poll: an isolate spawn every 700 ms cost more
+    // CPU than the poll itself (see RustBridge.trayPollSync).
+    _trayPoll = Timer.periodic(const Duration(milliseconds: 700), (_) {
       try {
-        final r = await RustBridge.trayPoll();
+        final r = RustBridge.trayPollSync();
         _logLines(r['log']);
+        if (r['window_visible'] is bool) {
+          _windowVisible = r['window_visible'] as bool;
+        }
+        _foregroundFullscreen = r['foreground_fullscreen'] == true;
         if (r['event'] == 'quit') exit(0);
         // Reopening from the tray counts as an opening: re-check
-        // for updates so a patch published while hidden is noticed.
-        if (r['event'] == 'open') _checkUpdates(silent: true);
+        // for updates so a patch published while hidden is
+        // noticed (throttled so repeated opens don't hammer
+        // GitHub).
+        if (r['event'] == 'open') {
+          _windowVisible = true;
+          final last = _lastCheckAt;
+          if (last == null ||
+              DateTime.now().difference(last) >
+                  const Duration(seconds: 60)) {
+            _checkUpdates(silent: true);
+          }
+        }
       } catch (_) {}
     });
     _watchTimer?.cancel();
@@ -438,19 +538,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         }
       }, label: 'Close minimizes to tray');
 
-  Future<void> _togglePrintScreenSnipping(bool on) => _runBusy(() async {
-        _ownDialog();
-        _setProgress('Print Screen snipping: applying…', 0.5);
-        final r = await RustBridge.applyPrintScreenSnipping(on);
-        _logLines(r['log']);
-        if (r['ok'] == true) {
-          setState(() => _printScreenSnipping = on);
-        } else {
-          await _surfaceFailure('Print Screen snipping failed',
-              'The setting could not be applied, so the toggle was left unchanged. Check the Log for detail.');
-        }
-      }, label: 'Print Screen snipping');
-
   Future<void> _toggleHideShortcutArrows(bool on) => _runBusy(() async {
         _ownDialog();
         _setProgress('Shortcut arrows: applying…', 0.5);
@@ -467,56 +554,137 @@ class _ClosetHomeState extends State<ClosetHome> {
         }
       }, label: 'Shortcut arrows');
 
-  // Checked on every opening (silent) and from the sidebar button
-  // (manual). The Rust core compares the latest release version and
-  // the asset fingerprint (name|size|updated_at|digest) against the
-  // installed asset, so a same-version patched build is offered too.
-  // Dismissal is per asset: silent checks stay quiet for that exact
-  // asset, manual checks always show it.
-  Future<void> _checkUpdates({bool silent = false}) async {
-    if (!silent) { setState(() => _updateStatus = 'Checking…'); _setProgress('Checking for updates…', 0.5); }
-    try {
-      final r = await RustBridge.checkUpdate(appVersion, manual: !silent);
-      if (r['available'] == true) {
-        setState(() {
-          _updateInfo = r;
-          _updateDismissed = false;
-          _updateStatus = r['patch'] == true
-              ? 'Patched build available — same version, newer build.'
-              : '';
-        });
-      } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
-        setState(() {
-          _updateInfo = null;
-          if (!silent) {
-            _updateStatus = r['status'] == 'older'
-                ? 'Latest release is v${r['latest_version']}, older than your v$appVersion — no downgrade offered.'
-                : "You're up to date (v$appVersion).";
-          }
-        });
-      } else if (!silent) {
-        setState(() =>
-            _updateStatus = "Couldn't reach GitHub — check your connection and try again.");
-      }
-    } catch (_) {
-      if (!silent) {
-        setState(() =>
-            _updateStatus = "Couldn't reach GitHub — check your connection and try again.");
-      }
-    }
+  // Checked on every opening and periodically while open
+  // (silent, automatic) and from the sidebar button (manual,
+  // bypasses staged-rollout/quiet gates). The Rust core compares
+  // the latest release version and the asset fingerprint
+  // (name|size|updated_at|digest) against the installed asset,
+  // so a same-version patched build is installed too. No press
+  // is required and no dismissal blocks an automatic update;
+  // only the post-update changelog note is dismissible.
+  // Failures go to the status line and Log, never a dialog.
+  String _clock(DateTime t) {
+    String p(int v) => v.toString().padLeft(2, '0');
+    return '${p(t.hour)}:${p(t.minute)}';
   }
 
-  Future<void> _dismissUpdate() async {
-    final fp = (_updateInfo?['fingerprint'] ?? '').toString();
-    setState(() => _updateDismissed = true);
+  void _diag(String msg) {
+    if (mounted) setState(() => _updateStatus = msg);
+  }
+
+  void _scheduleNextCheck() {
+    _updateTimer?.cancel();
+    if (_updateDownloading) return;
+    _updateTimer = Timer(
+        updateCheckDelay(_updateFailures, _rng.nextDouble()),
+        () => _checkUpdates(silent: true));
+  }
+
+  Future<void> _loadChangelog() async {
+    try {
+      final r = await RustBridge.updateState(appVersion);
+      if (r['changelog'] is Map) {
+        setState(() =>
+            _changelog = Map<String, dynamic>.from(r['changelog'] as Map));
+      }
+      final last = (r['last_result'] ?? '').toString();
+      if (last.isNotEmpty) _logLine('Update: $last.');
+      final helper = (r['helper_result'] ?? '').toString();
+      if (helper.isNotEmpty) _logLine('Update helper: $helper');
+    } catch (_) {}
+  }
+
+  Future<void> _dismissChangelog() async {
+    final fp = (_changelog?['fingerprint'] ?? '').toString();
+    setState(() => _changelog = null);
     if (fp.isNotEmpty) {
       try {
         await RustBridge.dismissUpdate(fp);
-      } catch (_) {
-        // Dismissal persistence is best-effort; the banner is
-        // already hidden for this session either way.
-      }
+      } catch (_) {}
     }
+  }
+
+  Future<void> _checkUpdates({bool silent = false}) async {
+    if (_updateChecking || _updateDownloading) return;
+    final manual = !silent;
+    _updateChecking = true;
+    _lastCheckAt = DateTime.now();
+    if (manual) {
+      _diag('Auto-update: checking…');
+      _setProgress('Checking for updates…', 0.5);
+    }
+    try {
+      final r = await RustBridge.checkUpdate(appVersion, manual: manual);
+      if (r['changelog'] is Map && _changelog == null) {
+        setState(() =>
+            _changelog = Map<String, dynamic>.from(r['changelog'] as Map));
+      }
+      if (r['available'] == true) {
+        _updateFailures = 0;
+        setState(() => _updateInfo = r);
+        _logLine(r['patch'] == true
+            ? 'Patched build found: v${r['version']} (same version, newer build) — installing automatically, no press needed.'
+            : 'Update found: v${r['version']} (you have v$appVersion) — installing automatically, no press needed.');
+        _diag('Auto-update: v${r['version']} found · ${_clock(DateTime.now())}');
+        if (manual) _manualInstallPending = true;
+        await _maybeInstall(manual: manual);
+      } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
+        _updateFailures = 0;
+        setState(() => _updateInfo = null);
+        if (r['status'] == 'older') {
+          _diag(
+              'Auto-update: on · latest v${r['latest_version']} is older, no downgrade');
+          _logLine(
+              'Latest release is v${r['latest_version']}, older than v$appVersion — no downgrade offered.');
+        } else {
+          _diag(
+              'Auto-update: on · checked ${_clock(DateTime.now())} · up to date');
+        }
+      } else {
+        _updateFailures++;
+        final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
+        _diag('Auto-update: check failed · retry in ~$retry min');
+        _logLine(
+            "Update check failed (couldn't reach GitHub); retrying in ~$retry min with backoff.");
+      }
+    } catch (e) {
+      _updateFailures++;
+      final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
+      _diag('Auto-update: check failed · retry in ~$retry min');
+      _logLine('ERROR: update check failed: $e');
+    } finally {
+      _updateChecking = false;
+      if (manual && !_updateDownloading) _setProgress('', 0);
+      _scheduleNextCheck();
+    }
+  }
+
+  void _deferInstall(String reason, Duration wait, {bool manual = false}) {
+    final version = (_updateInfo?['version'] ?? '').toString();
+    if (_lastDeferReason != reason) {
+      _lastDeferReason = reason;
+      _logLine('Update v$version restart deferred: $reason.');
+    }
+    _diag('Auto-update: v$version deferred — $reason');
+    _deferTimer?.cancel();
+    _deferTimer = Timer(
+        wait, () => _maybeInstall(manual: manual || _manualInstallPending));
+  }
+
+  // Busy always defers (even manual). Staged-rollout, fullscreen
+  // and quiet-hours gates are checked again just before restart
+  // in _downloadAndInstallUpdate, so the installer can download,
+  // verify and stage while they apply.
+  Future<void> _maybeInstall({bool manual = false}) async {
+    if (_updateInfo == null || _updateDownloading) return;
+    if (_busy || _capturing) {
+      _deferInstall('another operation is running',
+          const Duration(minutes: 1),
+          manual: manual);
+      return;
+    }
+    _manualInstallPending = false;
+    await _downloadAndInstallUpdate(auto: !manual);
   }
 
   Future<void> _openReleasesPage() async {
@@ -526,39 +694,79 @@ class _ClosetHomeState extends State<ClosetHome> {
     try {
       await Process.start('rundll32', ['url.dll,FileProtocolHandler', url]);
     } catch (_) {
-      setState(() => _updateStatus = 'Open $url in your browser to update manually.');
+      _diag('Open $url in your browser to update manually.');
     }
   }
 
+  // Explicit user choice only: the interactive installer. State
+  // is flushed and the pending update recorded first, and the
+  // fingerprint is recorded by the next launch only if the new
+  // build is proven to be running (a cancelled installer cannot
+  // fake it).
   Future<void> _runFallbackInstaller() async {
     if (_updateFallbackInstaller.isEmpty) return;
-    final fp = (_updateInfo?['fingerprint'] ?? '').toString();
-    final launched = await RustBridge.launchInstaller(
-        _updateFallbackInstaller,
-        fingerprint: fp,
-        silent: false);
-    if (launched['ok'] == true) exit(0);
-    setState(() => _updateStatus =
-        'Could not launch the installer — run ${_updateFallbackInstaller} yourself, or use the releases page.');
+    try {
+      await _flushStateBeforeRestart();
+      final info = _updateInfo ?? const {};
+      await RustBridge.recordPendingUpdate(
+          (info['fingerprint'] ?? '').toString(),
+          (info['version'] ?? '').toString(),
+          (info['notes'] ?? '').toString());
+      final launched = await RustBridge.launchInstaller(
+          _updateFallbackInstaller,
+          fingerprint: (info['fingerprint'] ?? '').toString(),
+          silent: false,
+          version: (info['version'] ?? '').toString(),
+          relaunchTray: !_windowVisible);
+      if (launched['ok'] == true) exit(0);
+      throw StateError('Installer launch failed');
+    } catch (e) {
+      _logLine('ERROR: manual installer failed: $e');
+      _diag(
+          'Could not launch the installer — run $_updateFallbackInstaller yourself, or use the releases page.');
+    }
+  }
+
+  // Everything the restart must not lose, written and fsynced
+  // (atomic rename in the Rust core) before the installer runs.
+  Future<void> _flushStateBeforeRestart() async {
+    for (final row in _drives) {
+      row.label = row.labelCtrl.text;
+      row.path = row.pathCtrl.text;
+    }
+    final r = await RustBridge.saveConfig(_drives);
+    if (r['ok'] != true) {
+      throw StateError(
+          'Could not save settings before restart: ${r['error'] ?? 'unknown error'}');
+    }
+    _logLine('Settings saved before update restart.');
   }
 
   Future<void> _downloadAndInstallUpdate(
-      [Map<String, dynamic>? explicitInfo]) async {
+      {Map<String, dynamic>? explicitInfo, bool auto = true}) async {
     final info = explicitInfo ?? _updateInfo;
-    if (info == null) return;
+    if (info == null || _updateDownloading) return;
     final url = (info['asset_url'] ?? '').toString();
     final name = (info['asset_name'] ?? '').toString();
     final version = (info['version'] ?? '').toString();
+    final fingerprint = (info['fingerprint'] ?? '').toString();
     if (url.isEmpty || name.isEmpty) return;
+    if (_busy || _capturing) {
+      setState(() => _updateInfo = info);
+      if (!auto) _manualInstallPending = true;
+      _deferInstall('another operation is running',
+          const Duration(minutes: 1),
+          manual: !auto);
+      return;
+    }
     // Exact asset name for this release, checked before downloading
     // (and again by the Rust verifier before anything runs).
     if (version.isNotEmpty && name != 'UtilityCloset-Setup-v$version.exe') {
-      setState(() {
-        _updateStatus =
-            'Unexpected update file name "$name" — refusing to download it. Use the releases page instead.';
-        _updateFallbackPage =
-            'https://github.com/shawnrodis/UtilityCloset/releases/latest';
-      });
+      _logLine(
+          'ERROR: unexpected update file name "$name" — refusing to download it.');
+      _diag('Auto-update: unexpected file "$name" — refused, see Log');
+      setState(() => _updateFallbackPage =
+          'https://github.com/shawnrodis/UtilityCloset/releases/latest');
       return;
     }
     _setProgress('Update: downloading…', 0);
@@ -569,56 +777,158 @@ class _ClosetHomeState extends State<ClosetHome> {
       _updateFallbackPage = '';
     });
     File? dest;
+    var staged = false;
     try {
-      final req = await http.Client().send(http.Request('GET', Uri.parse(url)));
-      if (req.statusCode != 200) throw StateError('HTTP ${req.statusCode}');
-      final total = req.contentLength ?? (info['asset_size'] as int? ?? 0);
-      dest = File('${Directory.systemTemp.path}\\$name');
-      final sink = dest.openWrite();
-      var got = 0;
-      await for (final chunk in req.stream) {
-        sink.add(chunk);
-        got += chunk.length;
-        if (total > 0) { setState(() => _updateProgress = got / total); _setProgress('Update: downloading… ${(got / total * 100).toStringAsFixed(0)}%', got / total); }
+      // Reuse an already-verified staged download (e.g. deferred
+      // by quiet hours after downloading) instead of fetching
+      // the installer again.
+      if (_stagedFingerprint == fingerprint &&
+          _stagedInstaller.isNotEmpty &&
+          File(_stagedInstaller).existsSync()) {
+        dest = File(_stagedInstaller);
+        _logLine('Update: reusing staged verified installer $name.');
+      } else {
+        final client = http.Client();
+        try {
+          final req =
+              await client.send(http.Request('GET', Uri.parse(url)));
+          if (req.statusCode != 200) {
+            throw StateError('HTTP ${req.statusCode}');
+          }
+          final total =
+              req.contentLength ?? (info['asset_size'] as int? ?? 0);
+          dest = File('${Directory.systemTemp.path}\\$name');
+          final sink = dest.openWrite();
+          var got = 0;
+          var lastPct = -1;
+          await for (final chunk in req.stream) {
+            sink.add(chunk);
+            got += chunk.length;
+            // Throttle rebuilds to whole-percent changes instead
+            // of two setStates per network chunk.
+            if (total > 0) {
+              final pct = (got / total * 100).floor();
+              if (pct != lastPct) {
+                lastPct = pct;
+                setState(() => _updateProgress = got / total);
+                _setProgress('Update: downloading… $pct%', got / total);
+              }
+            }
+          }
+          await sink.flush();
+          await sink.close();
+        } finally {
+          client.close();
+        }
       }
-      await sink.close();
       // Verify before launching: exact name, size, MZ header, and
-      // SHA-256 against GitHub's digest. A redirect/error page or a
-      // truncated/tampered file must never be run as an installer,
-      // and must never exit the app.
+      // SHA-256 against GitHub's digest (streamed in the Rust
+      // core). A redirect/error page or a truncated/tampered
+      // file must never be run as an installer, and must never
+      // exit the app.
       _setProgress('Update: verifying download…', 0.95);
       final verified = await RustBridge.verifyDownload(
         dest.path,
         name,
-        (info['asset_size'] as int?) ?? total,
+        (info['asset_size'] as int?) ?? 0,
         (info['asset_digest'] ?? '').toString(),
       );
       if (verified['ok'] != true) {
         throw StateError(
-            (verified['error'] ?? 'Download verification failed').toString());
+            (verified['error'] ?? 'Download verification failed')
+                .toString());
       }
-      setState(() =>
-          _updateStatus = 'Verified $name — installing silently, Utility Closet will relaunch…');
+      staged = true;
+      _stagedInstaller = dest.path;
+      _stagedFingerprint = fingerprint;
+      _logLine(
+          'Update: verified $name (SHA-256 ${verified['sha256']}).');
+      // Restart gates, checked after download/verify so the
+      // installer stages while they apply: staged rollout
+      // (server first, ~1h), fullscreen foreground, quiet hours
+      // Tue-Sat 12:30-21:00 ET, and busy. Manual installs
+      // bypass all but busy.
+      if (auto) {
+        final now = DateTime.now().toUtc();
+        final eligible = stagedEligibleAt(
+            (info['asset_updated_at'] ?? info['published_at'] ?? '')
+                .toString(),
+            fingerprint,
+            _computerName);
+        String? reason;
+        var wait = const Duration(minutes: 2);
+        if (_busy || _capturing) {
+          reason = 'another operation is running';
+          wait = const Duration(minutes: 1);
+        } else if (eligible != null && now.isBefore(eligible)) {
+          reason = 'staged rollout, server first (~1h)';
+          final until = eligible.difference(now);
+          wait = until > const Duration(minutes: 15)
+              ? const Duration(minutes: 15)
+              : until + const Duration(seconds: 5);
+        } else if (_foregroundFullscreen) {
+          reason = 'fullscreen app in foreground';
+        } else if (inQuietRestartWindow(now)) {
+          reason = 'quiet hours Tue–Sat 12:30–21:00 ET';
+          wait = const Duration(minutes: 15);
+        }
+        if (reason != null) {
+          setState(() => _updateDownloading = false);
+          _setProgress('', 0);
+          _logLine(
+              'Update v$version staged and verified; restart deferred.');
+          _deferInstall(reason, wait);
+          return;
+        }
+      }
+      _lastDeferReason = '';
+      await _flushStateBeforeRestart();
+      final recorded = await RustBridge.recordPendingUpdate(
+          fingerprint, version, (info['notes'] ?? '').toString());
+      if (recorded['ok'] != true) {
+        throw StateError('Could not record pending update');
+      }
+      _diag('Auto-update: installing v$version silently, will relaunch…');
       _setProgress('Update: installing silently, will relaunch…', 1);
+      _logLine(
+          'Update: installing v$version silently; relaunching ${!_windowVisible ? 'hidden in tray' : 'visible'} as it was. Rollback backup kept by the helper.');
       final launched = await RustBridge.launchInstaller(dest.path,
-          fingerprint: (info['fingerprint'] ?? '').toString(), silent: true);
+          fingerprint: fingerprint,
+          silent: true,
+          version: version,
+          relaunchTray: !_windowVisible);
       if (launched['ok'] != true) throw StateError('Installer launch failed');
-      // The helper waits 2s, installs silently (interactive fallback
-      // if that fails), records the asset fingerprint, and relaunches.
+      // The helper waits for exit, backs up the current install,
+      // installs silently (no interactive fallback), proves the
+      // new build via its version marker, rolls back on failure,
+      // and relaunches preserving tray state.
       exit(0);
     } catch (e) {
       _setProgress('', 0);
-      await _surfaceFailure('Update failed',
-          '$e\n\nYou can run the downloaded installer yourself or grab it from the releases page. See the Log.');
+      _logLine('ERROR: update to v$version failed: $e');
+      if (!staged) {
+        // Bad download: never reuse it.
+        _stagedInstaller = '';
+        _stagedFingerprint = '';
+        try {
+          if (dest != null && dest.existsSync()) dest.deleteSync();
+        } catch (_) {}
+        dest = null;
+      }
+      if (auto) _updateFailures++;
+      final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
       setState(() {
         _updateDownloading = false;
-        _updateStatus =
-            'Update failed ($e). You can run the downloaded installer yourself or grab it from the releases page.';
         _updateFallbackInstaller = dest?.path ?? '';
         _updateFallbackPage =
-            (info['page_url'] ?? 'https://github.com/shawnrodis/UtilityCloset/releases/latest')
+            (info['page_url'] ??
+                    'https://github.com/shawnrodis/UtilityCloset/releases/latest')
                 .toString();
       });
+      _diag(auto
+          ? 'Auto-update: v$version failed · retry in ~$retry min · see Log'
+          : 'Update failed — see Log; manual installer below');
+      _scheduleNextCheck();
     }
   }
 
@@ -640,7 +950,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Future<void> _reinstallPatch() async {
-    setState(() => _updateStatus = 'Preparing reinstall…');
+    _diag('Auto-update: preparing reinstall…');
     try {
       final resp = await http.get(
         Uri.parse(
@@ -651,20 +961,18 @@ class _ClosetHomeState extends State<ClosetHome> {
         },
       ).timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) {
-        setState(() => _updateStatus =
-            'Could not prepare reinstall (HTTP ${resp.statusCode}).');
+        _diag('Could not prepare reinstall (HTTP ${resp.statusCode}).');
         return;
       }
       final body = jsonDecode(resp.body) as Map<String, dynamic>;
       final tag =
           ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
       if (tag.isEmpty) {
-        setState(() => _updateStatus =
-            'Could not prepare reinstall (no releases found).');
+        _diag('Could not prepare reinstall (no releases found).');
         return;
       }
       if (_versionNewer(appVersion, tag)) {
-        setState(() => _updateStatus =
+        _diag(
             'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
         return;
       }
@@ -676,17 +984,16 @@ class _ClosetHomeState extends State<ClosetHome> {
       final assetUrl =
           asset == null ? '' : (asset['browser_download_url'] as String?) ?? '';
       if (asset == null || assetUrl.isEmpty) {
-        setState(() => _updateStatus =
-            'Reinstall file not found on the releases page.');
+        _diag('Reinstall file not found on the releases page.');
         return;
       }
-      setState(() => _updateStatus = _versionNewer(tag, appVersion)
+      _diag(_versionNewer(tag, appVersion)
           ? 'Installing v$tag (you have v$appVersion) — downloading…'
           : 'Reinstalling v$tag over this copy — downloading…');
       final size = (asset['size'] as int?) ?? 0;
       final updatedAt = (asset['updated_at'] as String?) ?? '';
       final digest = (asset['digest'] as String?) ?? '';
-      await _downloadAndInstallUpdate({
+      final info = <String, dynamic>{
         'version': tag,
         'asset_url': assetUrl,
         'asset_name': expected,
@@ -694,11 +1001,17 @@ class _ClosetHomeState extends State<ClosetHome> {
         'asset_updated_at': updatedAt,
         'asset_digest': digest,
         'fingerprint': '$expected|$size|$updatedAt|$digest',
+        'notes': (body['body'] as String?) ?? '',
+        'published_at': (body['published_at'] as String?) ?? '',
         'page_url': (body['html_url'] as String?) ??
             'https://github.com/shawnrodis/UtilityCloset/releases/latest',
-      });
+      };
+      setState(() => _updateInfo = info);
+      // Manual: bypasses staged-rollout and quiet gates.
+      await _downloadAndInstallUpdate(explicitInfo: info, auto: false);
     } catch (e) {
-      setState(() => _updateStatus = 'Could not prepare reinstall: $e');
+      _logLine('ERROR: could not prepare reinstall: $e');
+      _diag('Could not prepare reinstall — see Log.');
     }
   }
 
@@ -1383,7 +1696,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         final beforeTray = _trayAll;
         final beforeCopilot = _copilot;
         final beforeClassic = _classicMenu;
-        _logLine("Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF, Print Screen snipping OFF, shortcut arrows shown.");
+        _logLine("Resetting Windows Annoyances to Windows defaults (not your preferred settings): forced shutdown OFF, instant close OFF, welcome experience ON, show all tray icons OFF, Microsoft Copilot ON, classic context menu OFF, shortcut arrows shown.");
         final r = await RustBridge.resetDefaults();
         _logLines(r['log']);
         final s = await RustBridge.getStates();
@@ -1396,7 +1709,6 @@ class _ClosetHomeState extends State<ClosetHome> {
           _classicMenu = s['classic_context_menu'] == true;
           _startWithWindows = s['start_with_windows'] == true;
           _closeToTray = s['close_to_tray'] == true;
-          _printScreenSnipping = s['print_screen_snipping'] == true;
           _hideShortcutArrows = s['hide_shortcut_arrows'] == true;
         });
         if (beforeTray != _trayAll || beforeCopilot != _copilot || beforeClassic != _classicMenu) {
@@ -1426,7 +1738,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         'classic_context_menu': _classicMenu,
         'start_with_windows': _startWithWindows,
         'close_to_tray': _closeToTray,
-        'print_screen_snipping': _printScreenSnipping,
         'hide_shortcut_arrows': _hideShortcutArrows,
       });
       _setProgress('Audit: checking Copilot app/pin and tray icons…', 0.8);
@@ -1449,7 +1760,6 @@ class _ClosetHomeState extends State<ClosetHome> {
           case 'classic_context_menu': _classicMenu = intended; break;
           case 'start_with_windows': _startWithWindows = intended; break;
           case 'close_to_tray': _closeToTray = intended; break;
-          case 'print_screen_snipping': _printScreenSnipping = intended; break;
           case 'hide_shortcut_arrows': _hideShortcutArrows = intended; break;
         }
       }
@@ -1517,7 +1827,6 @@ class _ClosetHomeState extends State<ClosetHome> {
     if (drifted.contains('classic_context_menu')) await _toggleClassicMenu(_classicMenu);
     if (drifted.contains('start_with_windows')) await _toggleStartWithWindows(_startWithWindows);
     if (drifted.contains('close_to_tray')) await _toggleCloseToTray(_closeToTray);
-    if (drifted.contains('print_screen_snipping')) await _togglePrintScreenSnipping(_printScreenSnipping);
     if (drifted.contains('hide_shortcut_arrows')) await _toggleHideShortcutArrows(_hideShortcutArrows);
     await _audit(afterReapply: true);
   }
@@ -1660,7 +1969,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           const SizedBox(height: 12),
           _card('Windows Annoyances', [
             Text(
-                'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'} · Print Screen snipping ${_printScreenSnipping ? 'on' : 'off'} · Shortcut arrows ${_hideShortcutArrows ? 'hidden' : 'shown'}'),
+                'Forced shutdown ${_forcedShutdown ? 'on' : 'off'} · Instant close ${_instantClose ? 'on' : 'off'} · Welcome experience ${_welcome ? 'on' : 'off'} · Tray icons ${_trayAll ? 'all shown' : 'normal'} · Copilot ${_copilot ? 'on' : 'off'} · Classic menu ${_classicMenu ? 'on' : 'off'} · Shortcut arrows ${_hideShortcutArrows ? 'hidden' : 'shown'}'),
             const SizedBox(height: 10),
             FilledButton(
                 onPressed: () => setState(() => _nav = Nav.annoyances),
@@ -2105,14 +2414,6 @@ class _ClosetHomeState extends State<ClosetHome> {
         _toggleClassicMenu,
       ),
       _toggleRow(
-        'Print Screen opens Snipping Tool (always a new snip)',
-        _printScreenSnipping,
-        'Print Screen starts a new snip session every time, even if Snipping Tool is already open.',
-        'Sets Windows\' own Print Screen snipping setting, and while Utility Closet is resident it also registers a Print Screen hotkey that launches a fresh snip session — so pressing Print Screen again while Snipping Tool is already open starts a new snip instead of just focusing the existing window. Alt+Print Screen (active window) and Win+Print Screen (save to Pictures) are untouched. Every press is written to the Log, including whether Snipping Tool actually opened; if it does not, Utility Closet retries other launch methods automatically. Off by default.',
-        'Note: the always-a-new-snip part needs Utility Closet running (tray). Without it, Windows\' setting still opens Snipping Tool, just with Windows\' usual behaviour. Turning this off restores Print Screen copying the screen to the clipboard.',
-        _togglePrintScreenSnipping,
-      ),
-      _toggleRow(
         'Hide shortcut arrows',
         _hideShortcutArrows,
         'Desktop shortcut icons lose the little arrow overlay. Restarts Explorer.',
@@ -2141,7 +2442,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         expandedCrossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back), Print Screen snipping OFF, and shortcut arrows shown. This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
+          '"Defaults" here means Windows\' own defaults, not your preferred settings: forced shutdown OFF, instant close OFF, welcome experience ON (the post-update setup screen is allowed again — that is the Windows default, even though you will usually have it off), show all tray icons OFF, Microsoft Copilot ON (reinstalled if it was removed), and classic context menu OFF (Windows 11 menu back), and shortcut arrows shown. This covers every toggle on this page. If the tray-icons or Copilot state changed, Explorer restarts once so the taskbar picks it up.'),
         ],
       ),
       ]),
@@ -2326,11 +2627,14 @@ class _ClosetHomeState extends State<ClosetHome> {
                       child: Text(
                           'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%'),
                     ),
-                  if (_updateStatus.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Text(_updateStatus),
-                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                    child: Text(_updateStatus,
+                        style: const TextStyle(
+                            fontSize: 11, color: navyMuted),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis),
+                  ),
                   if (_updateFallbackInstaller.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -2398,7 +2702,46 @@ class _ClosetHomeState extends State<ClosetHome> {
                     child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (_updateInfo != null && !_updateDismissed)
+                  if (_changelog != null)
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                          'Updated to v${_changelog!['version']}',
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.bold)),
+                                      if ((_changelog!['notes'] ?? '')
+                                          .toString()
+                                          .trim()
+                                          .isNotEmpty)
+                                        Padding(
+                                          padding:
+                                              const EdgeInsets.only(top: 4),
+                                          child: Text(
+                                              (_changelog!['notes'] ?? '')
+                                                  .toString()
+                                                  .trim(),
+                                              maxLines: 6,
+                                              overflow:
+                                                  TextOverflow.ellipsis),
+                                        ),
+                                    ]),
+                              ),
+                              TextButton(
+                                  onPressed: _dismissChangelog,
+                                  child: const Text('Dismiss')),
+                            ]),
+                      ),
+                    ),
+                  if (_updateInfo != null)
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(12),
@@ -2406,22 +2749,14 @@ class _ClosetHomeState extends State<ClosetHome> {
                           Expanded(
                             child: Text(
                                 _updateInfo!['patch'] == true
-                                    ? 'Patched build available: v${_updateInfo!['version']} (same version, newer build)'
-                                    : 'Update available: v${_updateInfo!['version']} (you have v$appVersion)',
+                                    ? 'Patched build v${_updateInfo!['version']} found — installing automatically, no press needed'
+                                    : 'Update v${_updateInfo!['version']} found (you have v$appVersion) — installing automatically, no press needed',
                                 style: const TextStyle(
                                     fontWeight: FontWeight.bold)),
                           ),
                           if (_updateDownloading)
                             Text(
-                                'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%')
-                          else
-                            ElevatedButton(
-                                onPressed: () => _downloadAndInstallUpdate(),
-                                child: const Text('Update now')),
-                          const SizedBox(width: 8),
-                          TextButton(
-                              onPressed: _dismissUpdate,
-                              child: const Text('Dismiss')),
+                                'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%'),
                         ]),
                       ),
                     ),

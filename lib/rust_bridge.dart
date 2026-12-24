@@ -29,9 +29,12 @@ typedef _FreeNative = ffi.Void Function(ffi.Pointer<Utf8>);
 typedef _FreeDart = void Function(ffi.Pointer<Utf8>);
 
 class RustBridge {
+  static ffi.DynamicLibrary? _lib;
   static ffi.DynamicLibrary _open() {
     // Windows-only app: only the Windows DLL name is supported.
-    return ffi.DynamicLibrary.open('utility_closet_core.dll');
+    // Cached: the synchronous tray poll reuses one handle instead
+    // of reopening the DLL every 700 ms.
+    return _lib ??= ffi.DynamicLibrary.open('utility_closet_core.dll');
   }
 
   static String _readAndFree(
@@ -173,15 +176,18 @@ class RustBridge {
       _iso('uc_apply_start_with_windows', jsonEncode({'on': on}));
   static Future<Map<String, dynamic>> applyCloseToTray(bool on) =>
       _iso('uc_apply_close_to_tray', jsonEncode({'on': on}));
-  static Future<Map<String, dynamic>> applyPrintScreenSnipping(bool on) =>
-      _iso('uc_apply_print_screen_snipping', jsonEncode({'on': on}));
   static Future<Map<String, dynamic>> applyHideShortcutArrows(bool on) =>
       _iso('uc_apply_hide_shortcut_arrows', jsonEncode({'on': on}));
   static Future<Map<String, dynamic>> trayStart(
           {required bool closeToTray, required bool hide}) =>
       _iso('uc_tray_start',
           jsonEncode({'close_to_tray': closeToTray, 'hide': hide}));
-  static Future<Map<String, dynamic>> trayPoll() => _isoNoArg('uc_tray_poll');
+  /// Synchronous on purpose: the tray poll runs every 700 ms for
+  /// the life of the app, and an Isolate.run spawn per poll cost
+  /// ~1.9 ms of CPU each (~160 ms/min) for an atomic swap. The
+  /// Rust side is a flag swap plus a window-visibility check.
+  static Map<String, dynamic> trayPollSync() =>
+      _decode(_call('uc_tray_poll', ''));
 
   /// Synchronous on purpose: called from main() before runApp.
   /// True when this process is the one instance. When another
@@ -224,8 +230,24 @@ class RustBridge {
       _iso('uc_check_update',
           jsonEncode({'current_version': currentVersion, 'manual': manual}));
 
+  /// Dismisses the post-update changelog note only; it never
+  /// blocks an automatic update.
   static Future<Map<String, dynamic>> dismissUpdate(String fingerprint) =>
       _iso('uc_dismiss_update', jsonEncode({'fingerprint': fingerprint}));
+
+  static Future<Map<String, dynamic>> recordPendingUpdate(
+          String fingerprint, String version, String notes) =>
+      _iso(
+          'uc_record_pending_update',
+          jsonEncode({
+            'fingerprint': fingerprint,
+            'version': version,
+            'notes': notes,
+          }));
+
+  static Future<Map<String, dynamic>> updateState(String currentVersion) =>
+      _iso('uc_update_state',
+          jsonEncode({'current_version': currentVersion}));
 
   static Future<Map<String, dynamic>> verifyDownload(String path,
           String assetName, int assetSize, String assetDigest) =>
@@ -243,11 +265,19 @@ class RustBridge {
   }
 
   static Future<Map<String, dynamic>> launchInstaller(String path,
-      {String fingerprint = '', bool silent = false}) async {
+      {String fingerprint = '',
+      bool silent = false,
+      String version = '',
+      bool relaunchTray = false}) async {
     return await _iso(
         'uc_launch_installer',
-        jsonEncode(
-            {'path': path, 'fingerprint': fingerprint, 'silent': silent}));
+        jsonEncode({
+          'path': path,
+          'fingerprint': fingerprint,
+          'silent': silent,
+          'version': version,
+          'relaunch_tray': relaunchTray,
+        }));
   }
 
   static String version() => _callNoArg('uc_version');

@@ -42,6 +42,33 @@ desktop shortcuts and an uninstaller.
 </tr>
 </table>
 
+## What's new in v1.2.6
+
+Updates now install themselves. Utility Closet checks on
+opening and periodically while it runs (tray included), and a
+new version or same-version patched build downloads, verifies
+(SHA-256 against GitHub), installs silently and relaunches
+with no press needed — hidden in the tray if it was hidden,
+visible if it was visible. The sidebar button still checks
+manually and installs right away. Automatic restarts wait out
+busy operations, a fullscreen app, and Tue–Sat 12:30–21:00 ET,
+and non-server machines wait about an hour after a release so
+the server copy goes first. A failed install rolls back to the
+previous build; the sidebar shows an auto-update status line,
+and after an update a dismissible note shows what changed.
+
+The "Print Screen opens Snipping Tool" toggle is removed,
+hotkey, keyboard hook and all. Your current Windows Print
+Screen setting is left exactly as it is — change it in Windows
+Settings > Accessibility > Keyboard if you want it different.
+
+Also faster: the tray poll no longer spawns an isolate every
+700 ms, the tray watcher reads the registry with reg.exe
+instead of launching PowerShell every minute, startup state
+reads run in parallel, download progress and log lines batch
+their UI updates, and installer verification streams instead
+of loading the whole file into memory.
+
 ## What's new in v1.2.5
 
 Two new Windows Annoyances toggles. "Print Screen opens Snipping
