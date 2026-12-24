@@ -199,8 +199,7 @@ page** instead of being stranded. Older release notes are on the
   Microsoft Copilot (off uninstalls the app, on reinstalls it via
   winget; Microsoft 365 Copilot is left alone), the classic
   Windows 11 context menu (full right-click menu, no Shift needed),
-  Print Screen always starting a new Snipping Tool session, and
-  hiding shortcut arrows. Reset to defaults
+  and hiding shortcut arrows. Reset to defaults
   covers every toggle on the page.
 - Log with Copy Log, Check for updates, Reinstall / patch, and About.
 
