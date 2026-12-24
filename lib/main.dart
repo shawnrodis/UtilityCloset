@@ -2596,9 +2596,9 @@ class _ClosetHomeState extends State<ClosetHome> {
                       ),
                     );
                   }),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 2),
                   const Divider(height: 1),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 4),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: FilledButton(
@@ -2607,7 +2607,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                             : () => _checkUpdates(silent: false),
                         child: const Text('Check for updates')),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
@@ -2628,11 +2628,11 @@ class _ClosetHomeState extends State<ClosetHome> {
                           'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%'),
                     ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
                     child: Text(_updateStatus,
                         style: const TextStyle(
                             fontSize: 11, color: navyMuted),
-                        maxLines: 3,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis),
                   ),
                   if (_updateFallbackInstaller.isNotEmpty)
@@ -2649,14 +2649,14 @@ class _ClosetHomeState extends State<ClosetHome> {
                           onPressed: _openReleasesPage,
                           child: const Text('Open releases page')),
                     ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 6),
                   const Divider(),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
                         onPressed: _showAbout, child: const Text('About')),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
@@ -2665,7 +2665,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                             : _captureAllSections,
                         child: const Text('Capture all sections')),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
@@ -2683,7 +2683,7 @@ class _ClosetHomeState extends State<ClosetHome> {
                       padding: const EdgeInsets.all(12),
                       child: Text(_shotStatus),
                     ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 6),
                   ],
                   ),
                 ),
