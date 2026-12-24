@@ -44,6 +44,12 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-24: updates no longer wait out work hours —
+that restart deferral is removed entirely; an update
+installs and restarts as soon as it is found, deferring
+only for a fullscreen app or busy work. No schedule or
+calendar has any impact on the app.
+
 Patched 2026-12-24: faster startup and a smaller installer —
 the startup reads (toggle states, printers, mapped-drive
 detection) now run in parallel instead of one after another,
@@ -58,7 +64,7 @@ new version or same-version patched build downloads, verifies
 with no press needed — hidden in the tray if it was hidden,
 visible if it was visible. The sidebar button still checks
 manually and installs right away. Automatic restarts wait out
-busy operations, a fullscreen app, and Tue–Sat 12:30–21:00 ET
+only busy operations and a fullscreen app
 (during a fullscreen game the download and verification still
 happen silently in the background — no focus steal, no prompt —
 and only the restart waits for a safe moment). A failed install rolls back to the
@@ -74,9 +80,7 @@ install deferred by busy work keeps its bypass.
 
 Patched 2026-12-24: removed the staged-rollout wait (non-server
 machines no longer wait about an hour, server copy no longer
-goes first) — updates install as soon as they are found, still
-deferring only for busy operations, a fullscreen app, and
-Tue–Sat 12:30–21:00 ET.
+goes first) — updates install as soon as they are found.
 
 The "Print Screen opens Snipping Tool" toggle is removed,
 hotkey, keyboard hook and all. Your current Windows Print

@@ -67,8 +67,9 @@ double uiScaleForSize(double width, double height) {
 // Checked on opening and periodically while open (including
 // tray-resident); a found update downloads, verifies, installs
 // silently and relaunches with no press. The sidebar button is
-// the manual path and bypasses the quiet-restart gates
-// (never the busy gate). No rollout delay.
+// the manual path and bypasses the fullscreen gate (never
+// the busy gate). No rollout delay, no schedule/calendar
+// deferral of any kind.
 
 /// Next periodic check: ~10 min after success, exponential
 /// backoff 10/20/40/60 min after failures, ±20% jitter either way
@@ -79,34 +80,6 @@ Duration updateCheckDelay(int failures, double jitter01) {
       : (10 << (failures - 1)).clamp(10, 60);
   final factor = 0.8 + 0.4 * jitter01.clamp(0.0, 1.0);
   return Duration(seconds: (baseMin * 60 * factor).round());
-}
-
-DateTime _nthSundayUtc(int year, int month, int n, int hourUtc) {
-  final first = DateTime.utc(year, month, 1);
-  final add = (7 - first.weekday) % 7;
-  return DateTime.utc(year, month, 1 + add + (n - 1) * 7, hourUtc);
-}
-
-/// US Eastern wall time for a UTC instant (DST: second Sunday of
-/// March 07:00 UTC to first Sunday of November 06:00 UTC).
-DateTime easternTime(DateTime utc) {
-  final u = utc.toUtc();
-  final dstStart = _nthSundayUtc(u.year, 3, 2, 7);
-  final dstEnd = _nthSundayUtc(u.year, 11, 1, 6);
-  final dst = !u.isBefore(dstStart) && u.isBefore(dstEnd);
-  return u.add(Duration(hours: dst ? -4 : -5));
-}
-
-/// Quiet restart window: Tue-Sat 12:30-21:00 Eastern (work
-/// hours). Automatic restart defers; download/verify may finish
-/// and stage. Manual installs bypass this.
-bool inQuietRestartWindow(DateTime nowUtc) {
-  final et = easternTime(nowUtc);
-  if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
-    return false;
-  }
-  final mins = et.hour * 60 + et.minute;
-  return mins >= 12 * 60 + 30 && mins < 21 * 60;
 }
 
 /// Automatic downloads are paced to this rate so background
@@ -568,7 +541,7 @@ class _ClosetHomeState extends State<ClosetHome> {
 
   // Checked on every opening and periodically while open
   // (silent, automatic) and from the sidebar button (manual,
-  // bypasses the quiet gates). The Rust core compares
+  // bypasses the fullscreen gate). The Rust core compares
   // the latest release version and the asset fingerprint
   // (name|size|updated_at|digest) against the installed asset,
   // so a same-version patched build is installed too. No press
@@ -686,7 +659,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   // Busy always defers (even manual). Fullscreen and
-  // quiet-hours gates are checked again just before restart
+  // fullscreen/busy gates are checked again just before restart
   // in _downloadAndInstallUpdate, so the installer can download,
   // verify and stage while they apply.
   Future<void> _maybeInstall({bool manual = false}) async {
@@ -794,7 +767,7 @@ class _ClosetHomeState extends State<ClosetHome> {
     var staged = false;
     try {
       // Reuse an already-verified staged download (e.g. deferred
-      // by quiet hours after downloading) instead of fetching
+      // by a fullscreen app after downloading) instead of fetching
       // the installer again.
       if (_stagedFingerprint == fingerprint &&
           _stagedInstaller.isNotEmpty &&
@@ -869,12 +842,10 @@ class _ClosetHomeState extends State<ClosetHome> {
       // Restart gates, checked after download/verify so the
       // installer downloads/verifies silently during a
       // fullscreen game (no focus steal, no prompt) and only
-      // the restart/install defers to the next safe moment:
-      // foreground, quiet hours Tue-Sat 12:30-21:00 ET, and
-      // busy. No rollout delay. Manual installs bypass all
-      // but busy.
+      // the restart/install defers: fullscreen foreground and
+      // busy work. No rollout delay, no schedule deferral.
+      // Manual installs bypass all but busy.
       if (auto) {
-        final now = DateTime.now().toUtc();
         String? reason;
         var wait = const Duration(minutes: 2);
         if (_busy || _capturing) {
@@ -882,9 +853,6 @@ class _ClosetHomeState extends State<ClosetHome> {
           wait = const Duration(minutes: 1);
         } else if (_foregroundFullscreen) {
           reason = 'fullscreen app in foreground';
-        } else if (inQuietRestartWindow(now)) {
-          reason = 'quiet hours Tue–Sat 12:30–21:00 ET';
-          wait = const Duration(minutes: 15);
         }
         if (reason != null) {
           setState(() => _updateDownloading = false);
@@ -1021,7 +989,7 @@ class _ClosetHomeState extends State<ClosetHome> {
             'https://github.com/shawnrodis/UtilityCloset/releases/latest',
       };
       setState(() => _updateInfo = info);
-      // Manual: bypasses the quiet gates.
+      // Manual: bypasses the fullscreen gate.
       await _downloadAndInstallUpdate(explicitInfo: info, auto: false);
     } catch (e) {
       _logLine('ERROR: could not prepare reinstall: $e');
