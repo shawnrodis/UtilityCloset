@@ -68,7 +68,12 @@ double uiScaleForSize(double width, double height) {
 // tray-resident); a found update downloads, verifies, installs
 // silently and relaunches with no press. The sidebar button is
 // the manual path and bypasses the fullscreen gate (never
-// the busy gate). No rollout delay.
+// the busy gate). No rollout delay. Failed-install guard: an
+// installer that exits 0 without proving the new build landed
+// rolls back; a build that fails to land twice stops auto-
+// retrying (manual Check/Reinstall still installs it); a landed
+// build that crashes before first-launch proof rolls back on
+// its next start.
 
 /// Next periodic check: ~10 min after success, exponential
 /// backoff 10/20/40/60 min after failures, ±20% jitter either way
@@ -102,6 +107,9 @@ Duration backgroundPacingDelay({
 }
 
 bool startMinimizedToTray = false;
+// True when this start is the first launch of a landed update
+// and first-launch proof is owed once startup completes.
+bool firstLaunchProofPending = false;
 void main(List<String> args) {
   startMinimizedToTray = args.contains('--tray');
   // One instance only: a second launch focuses the running
@@ -109,6 +117,25 @@ void main(List<String> args) {
   // another copy with its own tray icon.
   if (!RustBridge.claimSingleInstance(tray: startMinimizedToTray)) {
     exit(0);
+  }
+  // Reconcile any pending update before the UI starts, so a
+  // crash anywhere in startup counts as the unproven first
+  // launch. A second start with no proof means the landed build
+  // crashed: the Rust core has spawned the rollback helper
+  // (restore backup, relaunch old build), so exit and let it.
+  // If the helper could not spawn, keep running this build —
+  // the pending record is cleared and the build is blocked from
+  // automatic reinstall, so nothing loops.
+  try {
+    final r = RustBridge.reconcileUpdateSync(appVersion,
+        relaunchTray: startMinimizedToTray);
+    if (r['action'] == 'rollback' && r['spawned'] == true) {
+      exit(0);
+    }
+    firstLaunchProofPending = r['action'] == 'awaiting_proof';
+  } catch (_) {
+    // Reconcile must never stop the app opening; the update
+    // check reconciles again (once-per-process guard in Rust).
   }
   runApp(const UtilityClosetApp());
 }
@@ -311,6 +338,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   String _stagedInstaller = '';
   String _stagedFingerprint = '';
   String _lastDeferReason = '';
+  String _lastBlockedFingerprint = '';
   DateTime? _lastCheckAt;
   final _rng = Random();
   // Manual fallback after a failed download/verify/launch: the
@@ -438,6 +466,24 @@ class _ClosetHomeState extends State<ClosetHome> {
       }
       _logLine('Utility Closet started (running as Administrator).');
       await Future.wait([_initTray(), _loadChangelog()]);
+      // Startup completed on this build: if it just landed from
+      // an update, that is its first-launch proof — record it,
+      // arm the changelog, drop the rollback backup. A crash
+      // before this point would have rolled back on next start.
+      if (firstLaunchProofPending) {
+        firstLaunchProofPending = false;
+        try {
+          final r = await RustBridge.proveFirstLaunch(appVersion);
+          if (r['changelog'] is Map) {
+            setState(() => _changelog =
+                Map<String, dynamic>.from(r['changelog'] as Map));
+          }
+          final last = (r['last_result'] ?? '').toString();
+          if (r['ok'] == true && last.isNotEmpty) {
+            _logLine('Update: $last (first launch proven).');
+          }
+        } catch (_) {}
+      }
       // Check on opening, then periodically while open (tray
       // resident included) with jitter/backoff — see
       // _scheduleNextCheck. A found update installs itself.
@@ -571,6 +617,10 @@ class _ClosetHomeState extends State<ClosetHome> {
         setState(() =>
             _changelog = Map<String, dynamic>.from(r['changelog'] as Map));
       }
+      // Belt and braces: if main()'s reconcile somehow did not
+      // report it, a landed build owing proof is picked up here
+      // so startup completion still proves it this launch.
+      if (r['awaiting_proof'] == true) firstLaunchProofPending = true;
       final last = (r['last_result'] ?? '').toString();
       if (last.isNotEmpty) _logLine('Update: $last.');
       final helper = (r['helper_result'] ?? '').toString();
@@ -614,6 +664,23 @@ class _ClosetHomeState extends State<ClosetHome> {
         // A periodic check must not lose a manual install that
         // was deferred by busy work.
         await _maybeInstall(manual: manual || _manualInstallPending);
+      } else if (r['status'] == 'blocked_failed') {
+        // This exact build already failed to land twice: stop
+        // auto-retrying it every check. Manual Check and
+        // Reinstall / patch still install it (they bypass this
+        // block in the Rust decision / by not checking at all),
+        // and a re-uploaded build has a new fingerprint, so it
+        // is offered automatically again.
+        _updateFailures = 0;
+        setState(() => _updateInfo = null);
+        _diag(
+            'Auto-update: v${r['version']} blocked after failed installs — use Reinstall / patch');
+        final fp = (r['fingerprint'] ?? '').toString();
+        if (_lastBlockedFingerprint != fp) {
+          _lastBlockedFingerprint = fp;
+          _logLine(
+              'Update v${r['version']} failed to install before, so it will not auto-retry. Use Reinstall / patch to try again.');
+        }
       } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
         _updateFailures = 0;
         setState(() => _updateInfo = null);
@@ -881,8 +948,10 @@ class _ClosetHomeState extends State<ClosetHome> {
       if (launched['ok'] != true) throw StateError('Installer launch failed');
       // The helper waits for exit, backs up the current install,
       // installs silently (no interactive fallback), proves the
-      // new build via its version marker, rolls back on failure,
-      // and relaunches preserving tray state.
+      // new build via its version marker, rolls back on any
+      // failure (including exit 0 with an unproven marker), and
+      // relaunches preserving tray state. The backup is kept
+      // until the new build proves its first launch.
       exit(0);
     } catch (e) {
       _setProgress('', 0);

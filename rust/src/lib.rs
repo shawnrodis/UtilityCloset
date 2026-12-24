@@ -2852,6 +2852,14 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
 // fingerprint = a patched build was re-uploaded under the same version
 // number, and it is offered too. No dismissal blocks an automatic update; only the
 // post-update changelog note is dismissible.
+// Failed-install guard (FileNamerAI pattern): an installer that exits
+// 0 without proving the new build landed (marker empty / unchanged /
+// wrong version) rolls back to the backup instead of relaunching the
+// unproven build; a build that fails to land twice is blocked from
+// automatic retry (manual Check / Reinstall still installs it), so a
+// deterministic failure cannot retry every ~10 minutes forever; and a
+// landed build must prove its first launch (startup completes) or the
+// next start rolls back to the kept backup and blocks that build.
 // Downloading lives in Dart (progress UI); verification (exact name,
 // size, MZ header, SHA-256 against GitHub's digest) and the silent
 // install + relaunch helper live here.
@@ -2911,6 +2919,28 @@ struct UpdateState {
     /// and a cancelled manual install cannot fake it.
     #[serde(default)]
     pending_old_marker: String,
+    /// Starts of the landed build that never reached first-launch
+    /// proof. Counted once per process at reconcile time; a second
+    /// start with no proof means the first crashed, so the kept
+    /// backup is restored instead of running the bad build again.
+    #[serde(default)]
+    pending_attempts: u32,
+    /// True once the landed build proved its first launch. The
+    /// pending record then only carries the changelog note.
+    #[serde(default)]
+    pending_proven: bool,
+    /// Rollback backup folder the helper keeps until first-launch
+    /// proof (%APPDATA%\UtilityCloset\rollback).
+    #[serde(default)]
+    pending_backup_path: String,
+    /// Build that failed to land / crashed on first launch, and how
+    /// many times. At two failures it is blocked from automatic
+    /// retry; a manual Check / Reinstall still installs it, and a
+    /// proven install of it clears the block.
+    #[serde(default)]
+    failed_fingerprint: String,
+    #[serde(default)]
+    failed_count: u32,
     #[serde(default)]
     changelog_dismissed_fingerprint: String,
     #[serde(default)]
@@ -2955,16 +2985,21 @@ fn needs_baseline(current: &str, latest: &str, installed_fingerprint: &str) -> b
 }
 
 /// Pure decision: "available" | "patch_available" | "up_to_date" |
-/// "older". Never offers a downgrade. A dismissed banner never
-/// blocks an automatic update (pre-1.2.6 dismissals included);
-/// only the post-update changelog note is dismissible.
+/// "older" | "blocked_failed". Never offers a downgrade. A dismissed
+/// banner never blocks an automatic update (pre-1.2.6 dismissals
+/// included); only the post-update changelog note is dismissible.
+/// A build that already failed to land twice is not auto-retried —
+/// "blocked_failed" for automatic checks, still offered to a manual
+/// Check (Reinstall bypasses the check entirely) so the user can
+/// force one more try after fixing whatever broke it.
 fn update_decision(
     current: &str,
     latest: &str,
     fingerprint: &str,
     state: &UpdateState,
+    manual: bool,
 ) -> &'static str {
-    if parse_ver(latest) > parse_ver(current) {
+    let would_offer = if parse_ver(latest) > parse_ver(current) {
         "available"
     } else if parse_ver(latest) < parse_ver(current) {
         "older"
@@ -2974,6 +3009,16 @@ fn update_decision(
         "patch_available"
     } else {
         "up_to_date"
+    };
+    if !manual
+        && (would_offer == "available" || would_offer == "patch_available")
+        && !fingerprint.is_empty()
+        && state.failed_fingerprint == fingerprint
+        && state.failed_count >= 2
+    {
+        "blocked_failed"
+    } else {
+        would_offer
     }
 }
 
@@ -2985,46 +3030,184 @@ fn installed_marker() -> String {
     std::fs::read_to_string(p).map(|t| t.trim().to_string()).unwrap_or_default()
 }
 
-/// Settle a pending update against the build actually running.
-/// Proof, not hope: the running version must be the pending
-/// version AND the installer marker must have changed (or newly
-/// appeared, updating from a pre-marker build). Only then is the
-/// fingerprint recorded as installed and the changelog armed.
-/// If a different version is running, the install was rolled
-/// back or cancelled — the pending record is dropped and the
-/// fingerprint is NOT recorded. Returns true if state changed.
-fn reconcile_update_state(state: &mut UpdateState, current: &str, marker: &str) -> bool {
-    if state.pending_fingerprint.is_empty() {
+/// Did the pending build actually land? Proof, not hope: the
+/// running version must be the pending version AND the installer
+/// marker must have changed (or newly appeared, updating from a
+/// pre-marker build) to that version. A newer version running also
+/// proves itself even with no marker (the recorded installed asset
+/// is for an older version), but a same-version patch can only be
+/// proven by the marker — version equality alone cannot tell it
+/// from the build it was meant to replace.
+fn pending_landed(state: &UpdateState, current: &str, marker: &str) -> bool {
+    if parse_ver(current) != parse_ver(&state.pending_version) {
         return false;
     }
-    let proven = parse_ver(current) == parse_ver(&state.pending_version)
-        && !marker.is_empty()
+    let marker_proves = !marker.is_empty()
         && marker != state.pending_old_marker
         && parse_ver(marker.split_whitespace().next().unwrap_or("")) == parse_ver(current);
-    if proven {
-        state.installed_fingerprint = state.pending_fingerprint.clone();
-        state.last_result = format!("installed v{}", state.pending_version);
-        // pending_* stay: they carry the changelog note until dismissed.
-        state.pending_old_marker = marker.to_string();
-        true
-    } else if parse_ver(current) != parse_ver(&state.pending_version) {
+    if marker_proves {
+        return true;
+    }
+    // The build being replaced must actually have been older:
+    // its marker (when it had one) predates the running version.
+    // A same-version patch over a hand-installed copy whose
+    // recorded fingerprint is merely stale has an old marker at
+    // the running version, so only a changed marker proves it.
+    let replaced_was_older = state.pending_old_marker.is_empty()
+        || parse_ver(
+            state.pending_old_marker.split_whitespace().next().unwrap_or(""),
+        ) < parse_ver(current);
+    replaced_was_older
+        && fingerprint_version(&state.installed_fingerprint)
+            .map(|v| parse_ver(&v) < parse_ver(current))
+            .unwrap_or(false)
+        && fingerprint_version(&state.pending_fingerprint)
+            .map(|v| parse_ver(&v) == parse_ver(current))
+            .unwrap_or(false)
+}
+
+fn count_failed(state: &mut UpdateState, fingerprint: &str) {
+    if state.failed_fingerprint == fingerprint && !fingerprint.is_empty() {
+        state.failed_count += 1;
+    } else {
+        state.failed_fingerprint = fingerprint.to_string();
+        state.failed_count = 1;
+    }
+}
+
+fn clear_pending(state: &mut UpdateState) {
+    state.pending_fingerprint.clear();
+    state.pending_version.clear();
+    state.pending_notes.clear();
+    state.pending_old_marker.clear();
+    state.pending_attempts = 0;
+    state.pending_proven = false;
+    state.pending_backup_path.clear();
+}
+
+/// Record what is about to be installed, just before the helper
+/// launches. A fresh pending record always starts unproven with no
+/// first-launch attempts; the failed-install block is left alone
+/// (a manual retry that lands and proves itself clears it, one
+/// that fails again counts another failure).
+fn record_pending(
+    state: &mut UpdateState,
+    fingerprint: &str,
+    version: &str,
+    notes: &str,
+    old_marker: &str,
+    backup_path: &str,
+) {
+    state.pending_fingerprint = fingerprint.to_string();
+    state.pending_version = version.to_string();
+    state.pending_notes = notes.to_string();
+    state.pending_old_marker = old_marker.to_string();
+    state.pending_attempts = 0;
+    state.pending_proven = false;
+    state.pending_backup_path = backup_path.to_string();
+}
+
+/// What reconcile decided the caller must do next.
+#[derive(Debug, PartialEq, Eq)]
+enum ReconcileAction {
+    /// Nothing pending, already proven, or a failure was counted
+    /// and the pending record dropped.
+    None,
+    /// The new build landed and this is its first start: the
+    /// attempt is counted, proof is owed once startup completes.
+    AwaitingProof,
+    /// The new build landed but a previous start never proved
+    /// itself — it crashed on first launch. Restore the backup
+    /// (path carried here; the pending record is already cleared
+    /// and the build blocked) and relaunch the old build.
+    RollbackCrash { backup_path: String, version: String },
+}
+
+/// Settle a pending update against the build actually running.
+/// Landed + first start: count the attempt, fingerprint NOT yet
+/// recorded — first-launch proof (prove_first_launch, after
+/// startup completes) records it and arms the changelog. Landed +
+/// an attempt already counted: the previous start crashed before
+/// proof, so block the build and ask the caller to roll back to
+/// the kept backup. Not landed (rolled back, cancelled, marker
+/// unproven): count the failure — auto-blocked after two — drop
+/// the pending record, fingerprint NOT recorded. Returns
+/// (state changed, action). Pure: the FFI layer runs it once per
+/// process, so periodic checks in the same launch can never count
+/// a second attempt or trigger a spurious rollback.
+fn reconcile_update_state(
+    state: &mut UpdateState,
+    current: &str,
+    marker: &str,
+) -> (bool, ReconcileAction) {
+    if state.pending_fingerprint.is_empty() || state.pending_proven {
+        return (false, ReconcileAction::None);
+    }
+    // Legacy state from before first-launch proof existed: the old
+    // reconcile already recorded this fingerprint as installed, so
+    // it is proven — never count it as a failure or a crash.
+    if state.installed_fingerprint == state.pending_fingerprint
+        && parse_ver(current) == parse_ver(&state.pending_version)
+    {
+        state.pending_proven = true;
+        return (true, ReconcileAction::None);
+    }
+    if pending_landed(state, current, marker) {
+        if state.pending_attempts >= 1 {
+            let backup_path = state.pending_backup_path.clone();
+            let version = state.pending_version.clone();
+            state.failed_fingerprint = state.pending_fingerprint.clone();
+            state.failed_count = 2;
+            state.last_result = format!(
+                "v{version} crashed on first launch; rolling back and blocking automatic retry"
+            );
+            clear_pending(state);
+            return (true, ReconcileAction::RollbackCrash { backup_path, version });
+        }
+        state.pending_attempts = 1;
         state.last_result = format!(
-            "update to v{} did not take (still on v{current}); rolled back or cancelled",
+            "first launch of v{} after update; proof pending",
             state.pending_version
         );
-        state.pending_fingerprint.clear();
-        state.pending_version.clear();
-        state.pending_notes.clear();
-        state.pending_old_marker.clear();
-        true
-    } else {
-        false
+        return (true, ReconcileAction::AwaitingProof);
     }
+    // Not landed: install failed / rolled back / cancelled.
+    count_failed(state, &state.pending_fingerprint.clone());
+    state.last_result = format!(
+        "update to v{} did not take (still on v{current}); rolled back or cancelled (failure {} of 2 before automatic retry stops)",
+        state.pending_version, state.failed_count
+    );
+    clear_pending(state);
+    (true, ReconcileAction::None)
+}
+
+/// First-launch proof: startup completed on the landed build, so
+/// it works. Record the fingerprint as installed, arm the
+/// changelog, clear any failed-install block for this build, and
+/// let the caller delete the rollback backup. Returns true if
+/// this call proved the pending update.
+fn prove_first_launch(state: &mut UpdateState, current: &str, marker: &str) -> bool {
+    if state.pending_fingerprint.is_empty() || state.pending_proven {
+        return false;
+    }
+    if state.pending_attempts < 1 || !pending_landed(state, current, marker) {
+        return false;
+    }
+    state.installed_fingerprint = state.pending_fingerprint.clone();
+    state.pending_proven = true;
+    state.pending_old_marker = marker.to_string();
+    if state.failed_fingerprint == state.pending_fingerprint {
+        state.failed_fingerprint.clear();
+        state.failed_count = 0;
+    }
+    state.last_result = format!("installed v{}", state.pending_version);
+    true
 }
 
 /// Changelog note to show, if a proven update has not been dismissed.
 fn changelog_value(state: &UpdateState, current: &str) -> serde_json::Value {
-    if !state.pending_fingerprint.is_empty()
+    if state.pending_proven
+        && !state.pending_fingerprint.is_empty()
         && state.installed_fingerprint == state.pending_fingerprint
         && state.changelog_dismissed_fingerprint != state.pending_fingerprint
         && parse_ver(current) == parse_ver(&state.pending_version)
@@ -3039,7 +3222,36 @@ fn changelog_value(state: &UpdateState, current: &str) -> serde_json::Value {
     }
 }
 
-fn check_update_value(current_version: &str, _manual: bool) -> serde_json::Value {
+/// Reconcile at most once per process. The first caller is Dart's
+/// main() (before runApp), so a crash anywhere in startup still
+/// counts as the unproven first launch; later calls in the same
+/// launch (update-state read, periodic checks) must not count a
+/// second attempt or roll back a build that is still proving
+/// itself. Returns the action for that first call, None after.
+fn reconcile_once(current: &str) -> ReconcileAction {
+    static DONE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return ReconcileAction::None;
+    }
+    let path = update_state_path();
+    let mut state = load_update_state_from(&path);
+    let (changed, action) =
+        reconcile_update_state(&mut state, current, &installed_marker());
+    if changed {
+        save_update_state_to(&path, &state);
+    }
+    action
+}
+
+fn rollback_backup_path() -> PathBuf {
+    update_state_path()
+        .parent()
+        .map(|d| d.join("rollback"))
+        .unwrap_or_else(|| std::env::temp_dir().join("UtilityCloset-rollback"))
+}
+
+fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value {
     let failed = || serde_json::json!({ "available": false, "status": "check_failed" });
     // One client for the life of the process: periodic checks
     // reuse the TLS session instead of rebuilding it every time.
@@ -3087,17 +3299,24 @@ fn check_update_value(current_version: &str, _manual: bool) -> serde_json::Value
     let fingerprint = asset_fingerprint(&want, size, &updated_at, &digest);
 
     let state_path = update_state_path();
+    // Normally already reconciled by Dart's main(); once-per-process
+    // guard makes this a no-op then, and covers any path that
+    // reaches a check first.
+    let _ = reconcile_once(current_version);
     let mut state = load_update_state_from(&state_path);
-    if reconcile_update_state(&mut state, current_version, &installed_marker()) {
-        save_update_state_to(&state_path, &state);
-    }
     if needs_baseline(current_version, &version, &state.installed_fingerprint) {
         // First check with patch detection (or installed by hand):
         // this build is the baseline; only a later re-upload counts.
+        // A hand-installed build that was blocked is running fine,
+        // so its block is cleared with the baseline.
         state.installed_fingerprint = fingerprint.clone();
+        if state.failed_fingerprint == fingerprint {
+            state.failed_fingerprint.clear();
+            state.failed_count = 0;
+        }
         save_update_state_to(&state_path, &state);
     }
-    let status = update_decision(current_version, &version, &fingerprint, &state);
+    let status = update_decision(current_version, &version, &fingerprint, &state, manual);
     serde_json::json!({
         "available": status == "available" || status == "patch_available",
         "patch": status == "patch_available",
@@ -3115,6 +3334,7 @@ fn check_update_value(current_version: &str, _manual: bool) -> serde_json::Value
         "published_at": v["published_at"].as_str().unwrap_or(""),
         "changelog": changelog_value(&state, current_version),
         "last_result": state.last_result,
+        "failed_count": state.failed_count,
     })
 }
 
@@ -3190,10 +3410,13 @@ fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, di
 /// chose the manual installer), prove the new build landed
 /// (installer exit code + exe present + version.txt marker
 /// changed to the expected version), roll back to the backup if
-/// it did not, and relaunch preserving tray-hidden state.
+/// it did not — including an installer that exits 0 but leaves
+/// the marker empty, unchanged, or at the wrong version, which
+/// must never relaunch the unproven build — and relaunch
+/// preserving tray-hidden state. The backup is kept after a
+/// proven install until the new build proves its first launch.
 /// The fingerprint is NOT recorded here: the relaunched app
-/// records it only after reconcile_update_state proves the new
-/// build is the one running.
+/// records it only after first-launch proof.
 fn build_update_bat(
     installer: &str,
     silent: bool,
@@ -3245,18 +3468,53 @@ fn build_update_bat(
          for /f \"tokens=1\" %%V in (\"%NEWMARK%\") do set \"NEWVER=%%V\"\r\n\
          if not \"%RC%\"==\"0\" goto rollback\r\n\
          if not exist \"%INSTDIR%\\utility_closet_flutter.exe\" goto rollback\r\n\
-         if \"%NEWMARK%\"==\"\" goto unproven\r\n\
-         if \"%NEWMARK%\"==\"%OLDMARK%\" goto unproven\r\n\
-         if not \"%NEWVER%\"==\"{version}\" goto unproven\r\n\
-         >\"%RESULT%\" echo installed v{version} (marker %NEWMARK%)\r\n\
-         goto relaunch\r\n\
-         :unproven\r\n\
-         >\"%RESULT%\" echo install not proven (rc=%RC% marker=%NEWMARK%); fingerprint not recorded\r\n\
+         if \"%NEWMARK%\"==\"\" goto rollback\r\n\
+         if \"%NEWMARK%\"==\"%OLDMARK%\" goto rollback\r\n\
+         if not \"%NEWVER%\"==\"{version}\" goto rollback\r\n\
+         >\"%RESULT%\" echo installed v{version} (marker %NEWMARK%); awaiting first-launch proof\r\n\
          goto relaunch\r\n\
          :rollback\r\n\
-         >\"%RESULT%\" echo install failed (rc=%RC%); rolling back\r\n\
+         >\"%RESULT%\" echo install not proven (rc=%RC% marker=%NEWMARK%); rolling back, fingerprint not recorded\r\n\
          if exist \"%BACKUP%\\utility_closet_flutter.exe\" robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR /NFL /NDL /NJH /NJS /NP >nul\r\n\
          :relaunch\r\n\
+         if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
+         start \"\" \"%INSTDIR%\\utility_closet_flutter.exe\"{tray_arg}\r\n\
+         ) else (\r\n\
+         start \"\" \"{current_exe}\"{tray_arg}\r\n\
+         )\r\n\
+         del \"%~f0\"\r\n"
+    )
+}
+
+/// Crash-on-first-launch rollback .bat: the landed build started
+/// once, never proved itself, and started again — wait for it to
+/// exit, restore the kept backup over the install folder, and
+/// relaunch the old build preserving tray-hidden state. Spawned
+/// by the crashing build itself (uc_reconcile_update) before
+/// runApp; the pending record is already cleared and the build
+/// blocked, so the relaunched old build cannot loop.
+fn build_rollback_bat(current_exe: &str, backup_path: &str, relaunch_tray: bool) -> String {
+    let current_exe = current_exe.replace('"', "");
+    let backup_path = backup_path.replace('"', "");
+    let tray_arg = if relaunch_tray { " --tray" } else { "" };
+    format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"INSTDIR=%ProgramFiles%\\UtilityCloset\"\r\n\
+         set \"BACKUP={backup_path}\"\r\n\
+         set \"RESULT=%APPDATA%\\UtilityCloset\\update-result.txt\"\r\n\
+         timeout /t 2 /nobreak >nul\r\n\
+         set /a tries=0\r\n\
+         :waitloop\r\n\
+         tasklist /FI \"IMAGENAME eq utility_closet_flutter.exe\" 2>nul | find /I \"utility_closet_flutter.exe\" >nul\r\n\
+         if errorlevel 1 goto restore\r\n\
+         set /a tries+=1\r\n\
+         if %tries% GEQ 30 goto restore\r\n\
+         timeout /t 1 /nobreak >nul\r\n\
+         goto waitloop\r\n\
+         :restore\r\n\
+         >\"%RESULT%\" echo crashed on first launch; rolled back to the previous build\r\n\
+         if exist \"%BACKUP%\\utility_closet_flutter.exe\" robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR /NFL /NDL /NJH /NJS /NP >nul\r\n\
          if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
          start \"\" \"%INSTDIR%\\utility_closet_flutter.exe\"{tray_arg}\r\n\
          ) else (\r\n\
@@ -3864,18 +4122,85 @@ pub extern "C" fn uc_record_pending_update(input: *const c_char) -> *mut c_char 
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let path = update_state_path();
     let mut state = load_update_state_from(&path);
-    state.pending_fingerprint = get("fingerprint");
-    state.pending_version = get("version");
-    state.pending_notes = get("notes");
-    state.pending_old_marker = installed_marker();
+    record_pending(
+        &mut state,
+        &get("fingerprint"),
+        &get("version"),
+        &get("notes"),
+        &installed_marker(),
+        &rollback_backup_path().to_string_lossy(),
+    );
     let ok = save_update_state_to(&path, &state);
     json_ptr(serde_json::json!({ "ok": ok }))
 }
 
 #[no_mangle]
-pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
-    // Startup diagnostics + changelog: reconcile any pending
-    // update against the running build, then report.
+pub extern "C" fn uc_reconcile_update(input: *const c_char) -> *mut c_char {
+    // Called synchronously from Dart's main() after the
+    // single-instance claim, before runApp, so a crash anywhere in
+    // startup still counts as the unproven first launch. Once per
+    // process (see reconcile_once). On a crash-on-first-launch
+    // verdict this spawns the rollback .bat itself and reports
+    // "rollback" + spawned=true; Dart then exits and the .bat
+    // restores the backup and relaunches the old build. If the
+    // backup is missing or the .bat cannot spawn, spawned=false
+    // and Dart keeps running this build (pending already cleared,
+    // build blocked) rather than stranding the user with nothing.
+    let text = cstr_to_string(input);
+    let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let current = v
+        .get("current_version")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(APP_VERSION)
+        .to_string();
+    let relaunch_tray = v
+        .get("relaunch_tray")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    match reconcile_once(&current) {
+        ReconcileAction::AwaitingProof => {
+            json_ptr(serde_json::json!({ "action": "awaiting_proof" }))
+        }
+        ReconcileAction::RollbackCrash { backup_path, version } => {
+            let backup = if backup_path.is_empty() {
+                rollback_backup_path()
+            } else {
+                PathBuf::from(&backup_path)
+            };
+            let current_exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let bat = std::env::temp_dir().join("UtilityCloset-rollback.bat");
+            let bat_text = build_rollback_bat(
+                &current_exe,
+                &backup.to_string_lossy(),
+                relaunch_tray,
+            );
+            let spawned = backup.join("utility_closet_flutter.exe").exists()
+                && atomic_write(&bat, &bat_text).is_ok()
+                && new_cmd("cmd")
+                    .arg("/C")
+                    .arg(bat.to_string_lossy().as_ref())
+                    .spawn()
+                    .is_ok();
+            json_ptr(serde_json::json!({
+                "action": "rollback",
+                "spawned": spawned,
+                "version": version,
+            }))
+        }
+        ReconcileAction::None => {
+            json_ptr(serde_json::json!({ "action": "none" }))
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn uc_prove_first_launch(input: *const c_char) -> *mut c_char {
+    // Called once startup has completed on a landed build: record
+    // the fingerprint, arm the changelog, clear any failed block,
+    // and delete the rollback backup — it has done its job.
     let text = cstr_to_string(input);
     let current = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
@@ -3884,9 +4209,38 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
         .unwrap_or_else(|| APP_VERSION.to_string());
     let path = update_state_path();
     let mut state = load_update_state_from(&path);
-    if reconcile_update_state(&mut state, &current, &installed_marker()) {
+    let backup = if state.pending_backup_path.is_empty() {
+        rollback_backup_path()
+    } else {
+        PathBuf::from(&state.pending_backup_path)
+    };
+    let proven = prove_first_launch(&mut state, &current, &installed_marker());
+    if proven {
         save_update_state_to(&path, &state);
+        let _ = std::fs::remove_dir_all(&backup);
     }
+    json_ptr(serde_json::json!({
+        "ok": proven,
+        "changelog": changelog_value(&state, &current),
+        "last_result": state.last_result,
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
+    // Startup diagnostics + changelog. Reconcile already ran in
+    // main() (once per process); this only reports, so a build
+    // still owing first-launch proof is never mistaken for a
+    // crashed second start.
+    let text = cstr_to_string(input);
+    let current = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("current_version").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| APP_VERSION.to_string());
+    let _ = reconcile_once(&current);
+    let path = update_state_path();
+    let state = load_update_state_from(&path);
     let result_file = update_state_path()
         .parent()
         .map(|d| d.join("update-result.txt"))
@@ -3898,6 +4252,10 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
         "last_result": state.last_result,
         "helper_result": result_file,
         "installed_fingerprint": state.installed_fingerprint,
+        "awaiting_proof": !state.pending_fingerprint.is_empty()
+            && !state.pending_proven
+            && state.pending_attempts >= 1,
+        "failed_count": state.failed_count,
     }))
 }
 
@@ -4134,19 +4492,19 @@ mod tests {
         assert_eq!(fingerprint_version("junk"), None);
         let mut st = UpdateState { installed_fingerprint: fp.clone(), ..Default::default() };
         // Same version, same asset: up to date. Re-uploaded asset: patch.
-        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st), "up_to_date");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false), "up_to_date");
         let patched = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 124, "2026-12-18T00:00:00Z", "sha256:def");
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
         // A pre-1.2.6 dismissal never blocks an automatic update.
         st.dismissed_fingerprint = patched.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
         let newer = asset_fingerprint("UtilityCloset-Setup-v1.2.1.exe", 125, "2026-12-19T00:00:00Z", "sha256:ghi");
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
         st.dismissed_fingerprint = newer.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
         // Never downgrade; numeric version compare.
-        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st), "older");
-        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st), "available");
+        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, false), "older");
+        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st, false), "available");
     }
 
     #[test]
@@ -4201,7 +4559,13 @@ mod tests {
         assert!(bat.contains(":rollback"), "{bat}");
         assert!(bat.contains("robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR"), "{bat}");
         assert!(bat.contains("version.txt"), "{bat}");
-        assert!(bat.contains("if not \"%NEWVER%\"==\"1.2.6\" goto unproven"), "{bat}");
+        assert!(bat.contains("if not \"%NEWVER%\"==\"1.2.6\" goto rollback"), "{bat}");
+        // Installer rc=0 but marker empty / unchanged / wrong
+        // version: roll back, never relaunch the unproven build.
+        assert!(bat.contains("if \"%NEWMARK%\"==\"\" goto rollback"), "{bat}");
+        assert!(bat.contains("if \"%NEWMARK%\"==\"%OLDMARK%\" goto rollback"), "{bat}");
+        assert!(!bat.contains("unproven"), "{bat}");
+        assert!(bat.contains("awaiting first-launch proof"), "{bat}");
         // Fingerprint is never recorded by the helper.
         assert!(!bat.contains("update-state.json"), "{bat}");
         // Tray-hidden state preserved on relaunch.
@@ -4213,37 +4577,196 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_records_fingerprint_only_on_proof() {
+    fn failed_build_blocked_from_auto_retry_manual_bypasses() {
+        let fp = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 123, "t", "sha256:abc");
+        let patched = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 124, "t2", "sha256:def");
+        let newer = asset_fingerprint("UtilityCloset-Setup-v1.2.1.exe", 125, "t3", "sha256:ghi");
+        let mut st = UpdateState { installed_fingerprint: fp.clone(), ..Default::default() };
+        // One failure: still auto-retried once.
+        st.failed_fingerprint = patched.clone();
+        st.failed_count = 1;
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
+        // Two failures: automatic retry stops, manual Check still
+        // offers it (Reinstall bypasses the check entirely).
+        st.failed_count = 2;
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "blocked_failed");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, true), "patch_available");
+        // A different (re-uploaded / newer) build is not blocked by
+        // the old build's failures.
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
+        st.failed_fingerprint = newer.clone();
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "blocked_failed");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, true), "available");
+        // Blocked never masks up-to-date / older.
+        st.failed_fingerprint = fp.clone();
+        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false), "up_to_date");
+        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, false), "older");
+    }
+
+    #[test]
+    fn reconcile_counts_failures_and_blocks_after_two() {
+        // Same-version patch, marker unchanged (installer exited 0
+        // but nothing landed, helper rolled back): failure counted,
+        // pending dropped, fingerprint untouched. Previously this
+        // returned "no change" forever and the same build retried
+        // every check.
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
         let mut st = UpdateState {
-            installed_fingerprint: "old".into(),
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            ..Default::default()
+        };
+        for want_count in [1, 2] {
+            record_pending(&mut st, patched, "1.2.6", "notes",
+                "1.2.6 2026-12-24 01:00", r"C:\Users\x\AppData\Roaming\UtilityCloset\rollback");
+            assert_eq!(st.pending_attempts, 0);
+            assert!(!st.pending_proven);
+            let (changed, action) =
+                reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00");
+            assert!(changed);
+            assert_eq!(action, ReconcileAction::None);
+            assert_eq!(st.failed_fingerprint, patched);
+            assert_eq!(st.failed_count, want_count);
+            assert!(st.pending_fingerprint.is_empty());
+            assert_eq!(st.installed_fingerprint,
+                "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a");
+        }
+        // Deterministic failure no longer retries automatically;
+        // manual still can.
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false), "blocked_failed");
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true), "patch_available");
+        // Newer version that never landed counts the same way.
+        let mut st2 = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.5.exe|1|t|sha256:a".into(),
+            ..Default::default()
+        };
+        record_pending(&mut st2, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
+            "1.2.6", "", "1.2.5 x", "backup");
+        let (_, action) = reconcile_update_state(&mut st2, "1.2.5", "1.2.5 x");
+        assert_eq!(action, ReconcileAction::None);
+        assert_eq!(st2.failed_count, 1);
+        assert!(st2.last_result.contains("did not take"));
+    }
+
+    #[test]
+    fn first_launch_proof_records_and_clears_block() {
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let mut st = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            failed_fingerprint: patched.into(),
+            failed_count: 2,
+            ..Default::default()
+        };
+        // Manual retry of the blocked build lands (marker changed).
+        record_pending(&mut st, patched, "1.2.6", "notes",
+            "1.2.6 2026-12-24 01:00", "backup");
+        let (changed, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+        assert!(changed);
+        assert_eq!(action, ReconcileAction::AwaitingProof);
+        // Not recorded yet, changelog not armed: proof is still owed.
+        assert_eq!(st.installed_fingerprint,
+            "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a");
+        assert!(changelog_value(&st, "1.2.6").is_null());
+        // Startup completes: proof records it and clears the block.
+        assert!(prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
+        assert_eq!(st.installed_fingerprint, patched);
+        assert!(st.failed_fingerprint.is_empty());
+        assert_eq!(st.failed_count, 0);
+        assert_eq!(changelog_value(&st, "1.2.6")["version"], "1.2.6");
+        // Later starts: proven pending is inert, never a crash.
+        let (changed, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+        assert!(!changed);
+        assert_eq!(action, ReconcileAction::None);
+        assert!(!prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
+    }
+
+    #[test]
+    fn crash_on_first_launch_rolls_back_and_blocks() {
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let mut st = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            ..Default::default()
+        };
+        record_pending(&mut st, patched, "1.2.6", "notes",
+            "1.2.6 2026-12-24 01:00", r"C:\backup\rollback");
+        // First start of the landed build: attempt counted.
+        let (_, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+        assert_eq!(action, ReconcileAction::AwaitingProof);
+        // It crashed before proof; the next start rolls back to the
+        // kept backup instead of running the bad build again, and
+        // the build is blocked from automatic reinstall.
+        let (changed, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+        assert!(changed);
+        assert_eq!(action, ReconcileAction::RollbackCrash {
+            backup_path: r"C:\backup\rollback".into(),
+            version: "1.2.6".into(),
+        });
+        assert_eq!(st.failed_fingerprint, patched);
+        assert_eq!(st.failed_count, 2);
+        assert!(st.pending_fingerprint.is_empty());
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false), "blocked_failed");
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true), "patch_available");
+        // Rollback .bat restores the backup and relaunches old build.
+        let bat = build_rollback_bat(
+            r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe",
+            r"C:\backup\rollback", true);
+        assert!(bat.contains(r#"set "BACKUP=C:\backup\rollback""#), "{bat}");
+        assert!(bat.contains("robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR"), "{bat}");
+        assert!(bat.contains("utility_closet_flutter.exe\" --tray"), "{bat}");
+        assert!(bat.contains("tasklist"), "{bat}");
+    }
+
+    #[test]
+    fn stale_baseline_same_version_patch_still_needs_marker() {
+        // Hand-installed v1.2.6, recorded fingerprint still the
+        // v1.2.5 asset, same-version patch never landed (marker
+        // unchanged): version equality + stale baseline must not
+        // fake a landing.
+        let mut st = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.5.exe|1|t|sha256:a".into(),
+            ..Default::default()
+        };
+        record_pending(&mut st, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
+            "1.2.6", "", "1.2.6 2026-12-24 01:00", "backup");
+        assert!(!pending_landed(&st, "1.2.6", "1.2.6 2026-12-24 01:00"));
+        let (_, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00");
+        assert_eq!(action, ReconcileAction::None);
+        assert_eq!(st.failed_count, 1);
+        // A genuinely newer version running proves itself even if
+        // its marker is missing (replaced build was older).
+        let mut st2 = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.5.exe|1|t|sha256:a".into(),
+            ..Default::default()
+        };
+        record_pending(&mut st2, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
+            "1.2.6", "", "1.2.5 2026-12-20 01:00", "backup");
+        assert!(pending_landed(&st2, "1.2.6", ""));
+    }
+
+    #[test]
+    fn legacy_proven_pending_is_not_a_failure_or_crash() {
+        // State written before first-launch proof existed: pending
+        // retained for the changelog, fingerprint already recorded,
+        // old marker already advanced to the new marker.
+        let mut st = UpdateState {
+            installed_fingerprint: "new".into(),
             pending_fingerprint: "new".into(),
             pending_version: "1.2.6".into(),
             pending_notes: "notes".into(),
-            pending_old_marker: "1.2.5 2026-12-21 01:00".into(),
+            pending_old_marker: "1.2.6 2026-12-24 02:00".into(),
             ..Default::default()
         };
-        // Marker unchanged (cancelled / not installed): no record.
-        assert!(!reconcile_update_state(&mut st, "1.2.6", "1.2.5 2026-12-21 01:00"));
-        assert_eq!(st.installed_fingerprint, "old");
-        // New marker for the running version: proven, recorded,
-        // changelog armed until dismissed.
-        assert!(reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
-        assert_eq!(st.installed_fingerprint, "new");
+        let (changed, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+        assert!(changed);
+        assert_eq!(action, ReconcileAction::None);
+        assert!(st.pending_proven);
+        assert_eq!(st.failed_count, 0);
         assert_eq!(changelog_value(&st, "1.2.6")["version"], "1.2.6");
-        st.changelog_dismissed_fingerprint = "new".into();
-        assert!(changelog_value(&st, "1.2.6").is_null());
-        // Rolled back: still on the old version, pending dropped,
-        // fingerprint untouched.
-        let mut st2 = UpdateState {
-            installed_fingerprint: "old".into(),
-            pending_fingerprint: "new".into(),
-            pending_version: "1.2.6".into(),
-            ..Default::default()
-        };
-        assert!(reconcile_update_state(&mut st2, "1.2.5", "1.2.5 x"));
-        assert_eq!(st2.installed_fingerprint, "old");
-        assert!(st2.pending_fingerprint.is_empty());
-        assert!(st2.last_result.contains("did not take"));
     }
 
     #[test]
@@ -4260,6 +4783,9 @@ mod tests {
         let st = UpdateState { installed_fingerprint: "a|1".into(), dismissed_fingerprint: "b|2".into(),
             pending_fingerprint: "c|3".into(), pending_version: "1.2.6".into(),
             pending_notes: "n".into(), pending_old_marker: "m".into(),
+            pending_attempts: 1, pending_proven: true,
+            pending_backup_path: "bk".into(),
+            failed_fingerprint: "f|4".into(), failed_count: 2,
             changelog_dismissed_fingerprint: "d".into(), last_result: "r".into() };
         assert!(save_update_state_to(&path, &st));
         let back = load_update_state_from(&path);
@@ -4267,11 +4793,19 @@ mod tests {
         assert_eq!(back.dismissed_fingerprint, "b|2");
         assert_eq!(back.pending_fingerprint, "c|3");
         assert_eq!(back.pending_notes, "n");
+        assert_eq!(back.pending_attempts, 1);
+        assert!(back.pending_proven);
+        assert_eq!(back.pending_backup_path, "bk");
+        assert_eq!(back.failed_fingerprint, "f|4");
+        assert_eq!(back.failed_count, 2);
         // Legacy state files (pre-1.2.6 fields only) still parse.
         let legacy: UpdateState = serde_json::from_str(
             "{\"installed_fingerprint\":\"a\",\"dismissed_fingerprint\":\"b\"}").unwrap();
         assert_eq!(legacy.installed_fingerprint, "a");
         assert!(legacy.pending_fingerprint.is_empty());
+        assert_eq!(legacy.pending_attempts, 0);
+        assert!(!legacy.pending_proven);
+        assert_eq!(legacy.failed_count, 0);
         assert_eq!(load_update_state_from(&dir.join("missing.json")).installed_fingerprint, "");
         let _ = std::fs::remove_dir_all(&dir);
     }

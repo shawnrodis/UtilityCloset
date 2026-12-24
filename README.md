@@ -44,6 +44,18 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-24: failed-install guard — if the installer
+exits cleanly but the new build cannot be proven landed (its
+version marker is missing, unchanged, or wrong), the previous
+build is restored instead of relaunching the unproven one. A
+build that fails to land twice stops auto-retrying instead of
+retrying every check forever; Check for updates and
+Reinstall / patch still install it manually, and a re-uploaded
+build is offered again automatically. A new build that crashes
+on its first launch now rolls back to the previous build on
+its next start and is blocked the same way. Busy/fullscreen
+restart deferral is unchanged.
+
 Patched 2026-12-24: update timing simplified — an update
 installs and restarts as soon as it is found, deferring
 only for a fullscreen app or busy work.

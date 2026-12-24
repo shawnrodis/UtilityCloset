@@ -249,6 +249,30 @@ class RustBridge {
       _iso('uc_update_state',
           jsonEncode({'current_version': currentVersion}));
 
+  /// Synchronous on purpose: called from main() before runApp,
+  /// after the single-instance claim, so a crash anywhere in
+  /// startup counts as the unproven first launch of a landed
+  /// update. The Rust core reconciles once per process: counts
+  /// the first-launch attempt, counts a failed install, or — on
+  /// a second start with no proof — spawns the rollback helper
+  /// itself and reports action=rollback/spawned so main() exits.
+  static Map<String, dynamic> reconcileUpdateSync(String currentVersion,
+          {required bool relaunchTray}) =>
+      _decode(_call(
+          'uc_reconcile_update',
+          jsonEncode({
+            'current_version': currentVersion,
+            'relaunch_tray': relaunchTray,
+          })));
+
+  /// First-launch proof, once startup has completed: records the
+  /// landed build as installed, arms the changelog, clears any
+  /// failed-install block, and deletes the rollback backup.
+  static Future<Map<String, dynamic>> proveFirstLaunch(
+          String currentVersion) =>
+      _iso('uc_prove_first_launch',
+          jsonEncode({'current_version': currentVersion}));
+
   static Future<Map<String, dynamic>> verifyDownload(String path,
           String assetName, int assetSize, String assetDigest) =>
       _iso(
