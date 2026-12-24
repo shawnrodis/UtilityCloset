@@ -52,8 +52,9 @@ with no press needed — hidden in the tray if it was hidden,
 visible if it was visible. The sidebar button still checks
 manually and installs right away. Automatic restarts wait out
 busy operations, a fullscreen app, and Tue–Sat 12:30–21:00 ET
-(the download still happens during a game; the install waits
-for a safe moment). A failed install rolls back to the
+(during a fullscreen game the download and verification still
+happen silently in the background — no focus steal, no prompt —
+and only the restart waits for a safe moment). A failed install rolls back to the
 previous build; the sidebar shows an auto-update status line,
 and after an update a dismissible note shows what changed.
 

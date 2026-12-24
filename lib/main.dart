@@ -821,8 +821,9 @@ class _ClosetHomeState extends State<ClosetHome> {
       _logLine(
           'Update: verified $name (SHA-256 ${verified['sha256']}).');
       // Restart gates, checked after download/verify so the
-      // installer downloads during a game/fullscreen app and
-      // installs at the next safe moment: fullscreen
+      // installer downloads/verifies silently during a
+      // fullscreen game (no focus steal, no prompt) and only
+      // the restart/install defers to the next safe moment:
       // foreground, quiet hours Tue-Sat 12:30-21:00 ET, and
       // busy. No rollout delay. Manual installs bypass all
       // but busy.
