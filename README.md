@@ -44,6 +44,13 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-24: faster startup and a smaller installer —
+the startup reads (toggle states, printers, mapped-drive
+detection) now run in parallel instead of one after another,
+a dead Copilot-app check that cost 0.6–2.5 s of PowerShell on
+every launch is gone (nothing in the UI ever read it), and
+the installer uses solid LZMA compression.
+
 Updates now install themselves. Utility Closet checks on
 opening and periodically while it runs (tray included), and a
 new version or same-version patched build downloads, verifies

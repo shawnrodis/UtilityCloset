@@ -18,6 +18,9 @@ OutFile "UtilityCloset-Setup-v${APP_VERSION}.exe"
 InstallDir "$PROGRAMFILES\UtilityCloset"
 RequestExecutionLevel admin
 ShowInstDetails show
+; Solid LZMA: one compressed stream for the whole payload,
+; smaller download than the default zlib.
+SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !define MUI_ICON "..\assets\UtilityCloset4.ico"

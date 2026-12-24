@@ -404,11 +404,28 @@ class _ClosetHomeState extends State<ClosetHome> {
 
   Future<void> _startup() async {
     try {
-      final states = await RustBridge.getStates();
-      final drivesRaw = await RustBridge.loadConfig();
-      final drives = drivesRaw
-          .map((e) => DriveRowData.fromJson(e as Map<String, dynamic>))
-          .toList();
+      // Independent startup reads run concurrently instead of
+      // queueing behind each other: toggle states, printer list,
+      // and drive detection (config, then existing mappings).
+      // Results are still applied and logged in the same order.
+      final statesF = RustBridge.getStates();
+      final printersF = RustBridge.refreshPrinters();
+      final drivesF = () async {
+        final drivesRaw = await RustBridge.loadConfig();
+        final drives = drivesRaw
+            .map((e) => DriveRowData.fromJson(e as Map<String, dynamic>))
+            .toList();
+        final existing = await RustBridge.loadExisting(drives);
+        return (drives, existing);
+      }();
+      // ignore(): if one read fails first, the others must not
+      // surface as unhandled async errors; awaiting them below
+      // still throws into the catch.
+      statesF.ignore();
+      printersF.ignore();
+      drivesF.ignore();
+      final states = await statesF;
+      final (drives, existing) = await drivesF;
       setState(() {
         _forcedShutdown = states['forced_shutdown'] == true;
         _instantClose = states['instant_close_frozen'] == true;
@@ -425,7 +442,6 @@ class _ClosetHomeState extends State<ClosetHome> {
       });
       // Auto-detect on launch, like egui: drives/locations this PC
       // already has, whether or not the app configured them.
-      final existing = await RustBridge.loadExisting(_drives);
       _logLines(existing['log']);
       if (existing['drives'] is List) {
         setState(() {
@@ -434,7 +450,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               .toList();
         });
       }
-      final pr = await RustBridge.refreshPrinters();
+      final pr = await printersF;
       _logLines(pr['log']);
       if (pr['printers'] is List) {
         setState(() {
@@ -449,8 +465,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         });
       }
       _logLine('Utility Closet started (running as Administrator).');
-      await _initTray();
-      await _loadChangelog();
+      await Future.wait([_initTray(), _loadChangelog()]);
       // Check on opening, then periodically while open (tray
       // resident included) with jitter/backoff — see
       // _scheduleNextCheck. A found update installs itself.

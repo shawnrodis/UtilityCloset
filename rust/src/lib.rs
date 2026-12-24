@@ -615,23 +615,6 @@ fn is_copilot_enabled() -> bool {
     }
 }
 
-/// Is the standalone Microsoft Copilot app installed for this user?
-/// (Package family Microsoft.Copilot_8wekyb3d8bbwe; Microsoft 365
-/// Copilot is a different app and is deliberately left alone.)
-fn is_copilot_app_installed() -> bool {
-    match new_cmd("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Get-AppxPackage -Name 'Microsoft.Copilot*' | Select-Object -ExpandProperty Name",
-        ])
-        .output()
-    {
-        Ok(o) => !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
-        Err(_) => false,
-    }
-}
-
 const CLASSIC_MENU_KEY: &str =
     r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
 
@@ -684,14 +667,13 @@ fn get_states_value() -> serde_json::Value {
     // not the sum of ~11 process spawns). Intended states are
     // read from the ini once, not once per toggle.
     let intended = intended_states();
-    let (forced, instant, welcome, tray_all, copilot, copilot_app, classic, start_win, dark, arrows) =
+    let (forced, instant, welcome, tray_all, copilot, classic, start_win, dark, arrows) =
         std::thread::scope(|scope| {
             let a = scope.spawn(is_forced_shutdown);
             let b = scope.spawn(is_instant_close_frozen);
             let c = scope.spawn(is_welcome_experience_on);
             let d = scope.spawn(is_show_all_tray_icons);
             let e = scope.spawn(is_copilot_enabled);
-            let f = scope.spawn(is_copilot_app_installed);
             let g = scope.spawn(is_classic_context_menu);
             let h = scope.spawn(is_start_with_windows);
             let i = scope.spawn(is_dark_mode);
@@ -702,7 +684,6 @@ fn get_states_value() -> serde_json::Value {
                 c.join().unwrap_or(true),
                 d.join().unwrap_or(false),
                 e.join().unwrap_or(true),
-                f.join().unwrap_or(false),
                 g.join().unwrap_or(false),
                 h.join().unwrap_or(false),
                 i.join().unwrap_or(false),
@@ -715,7 +696,6 @@ fn get_states_value() -> serde_json::Value {
         "welcome_experience_on": welcome,
         "show_all_tray_icons": tray_all,
         "copilot_enabled": copilot,
-        "copilot_app_installed": copilot_app,
         "classic_context_menu": classic,
         "start_with_windows": start_win,
         "close_to_tray": intended.get("close_to_tray").copied().unwrap_or(true),
@@ -832,7 +812,26 @@ fn load_existing_vec(drives_in: &[DriveRow]) -> (Vec<DriveRow>, Vec<String>) {
     let mut drives: Vec<DriveRow> = drives_in.to_vec();
     let mut loaded_drives = 0usize;
     let mut confirmed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    match run_ps("Get-SmbMapping | Select-Object LocalPath,RemotePath | ConvertTo-Json -Compress") {
+    // The three reads below each spawn PowerShell and are
+    // independent, so run them concurrently; the merge order
+    // (live mappings, registry fallback, locations) is unchanged.
+    let (smb, network_reg, locations) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            run_ps("Get-SmbMapping | Select-Object LocalPath,RemotePath | ConvertTo-Json -Compress")
+        });
+        let b = scope.spawn(|| {
+            run_ps(
+                "Get-ChildItem 'HKCU:\\Network' -ErrorAction SilentlyContinue | Get-ItemProperty -ErrorAction SilentlyContinue | Select-Object @{N='Letter';E={$_.PSChildName}}, RemotePath | ConvertTo-Json -Compress",
+            )
+        });
+        let c = scope.spawn(collect_network_locations);
+        (
+            a.join().unwrap_or_else(|_| Err("mapped-drive read panicked".to_string())),
+            b.join().unwrap_or_else(|_| Err("registry drive read panicked".to_string())),
+            c.join().unwrap_or_default(),
+        )
+    });
+    match smb {
         Ok(text) => {
             if text.trim().is_empty() {
                 log.push("No live session mappings found (an elevated session sees only its own mappings).".to_string());
@@ -870,9 +869,7 @@ fn load_existing_vec(drives_in: &[DriveRow]) -> (Vec<DriveRow>, Vec<String>) {
     // value, and the same user's hive is readable from the elevated
     // process — so read those. Only letters SmbMapping didn't already
     // cover are added (live session wins if the two ever disagree).
-    if let Ok(text) = run_ps(
-        "Get-ChildItem 'HKCU:\\Network' -ErrorAction SilentlyContinue | Get-ItemProperty -ErrorAction SilentlyContinue | Select-Object @{N='Letter';E={$_.PSChildName}}, RemotePath | ConvertTo-Json -Compress",
-    ) {
+    if let Ok(text) = network_reg {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             for item in json_array(v) {
                 let Some(letter) = normalized_letter(&json_str(&item, "Letter")) else {
@@ -900,7 +897,7 @@ fn load_existing_vec(drives_in: &[DriveRow]) -> (Vec<DriveRow>, Vec<String>) {
         }
     }
     let mut loaded_locations = 0usize;
-    for (name, target) in collect_network_locations() {
+    for (name, target) in locations {
         if drives.iter().any(|r| r.is_location() && r.path.eq_ignore_ascii_case(&target)) {
             continue;
         }
@@ -4326,7 +4323,9 @@ mod tests {
         assert_eq!(s["welcome_experience_on"], true);
         assert_eq!(s["show_all_tray_icons"], false);
         assert_eq!(s["copilot_enabled"], true);
-        assert_eq!(s["copilot_app_installed"], false);
+        // No copilot_app_installed: the UI never read it, and the
+        // Get-AppxPackage PowerShell spawn cost 0.6-2.5 s at startup.
+        assert!(s.get("copilot_app_installed").is_none());
         assert!(s["backup_dir"].as_str().unwrap().ends_with("Utility Closet"));
         assert!(s["backup_file_path"]
             .as_str()
