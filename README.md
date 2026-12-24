@@ -44,11 +44,9 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
-Patched 2026-12-24: updates no longer wait out work hours —
-that restart deferral is removed entirely; an update
+Patched 2026-12-24: update timing simplified — an update
 installs and restarts as soon as it is found, deferring
-only for a fullscreen app or busy work. No schedule or
-calendar has any impact on the app.
+only for a fullscreen app or busy work.
 
 Patched 2026-12-24: faster startup and a smaller installer —
 the startup reads (toggle states, printers, mapped-drive

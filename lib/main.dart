@@ -68,8 +68,7 @@ double uiScaleForSize(double width, double height) {
 // tray-resident); a found update downloads, verifies, installs
 // silently and relaunches with no press. The sidebar button is
 // the manual path and bypasses the fullscreen gate (never
-// the busy gate). No rollout delay, no schedule/calendar
-// deferral of any kind.
+// the busy gate). No rollout delay.
 
 /// Next periodic check: ~10 min after success, exponential
 /// backoff 10/20/40/60 min after failures, ±20% jitter either way
@@ -843,7 +842,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       // installer downloads/verifies silently during a
       // fullscreen game (no focus steal, no prompt) and only
       // the restart/install defers: fullscreen foreground and
-      // busy work. No rollout delay, no schedule deferral.
+      // busy work. No rollout delay.
       // Manual installs bypass all but busy.
       if (auto) {
         String? reason;
