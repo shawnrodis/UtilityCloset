@@ -2308,6 +2308,21 @@ mod tray_win {
     struct Rect { left:i32, top:i32, right:i32, bottom:i32 }
     #[repr(C)]
     struct MonitorInfo { cb_size:u32, monitor:Rect, work:Rect, flags:u32 }
+    #[link(name="shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(msg:u32,data:*mut NotifyIconDataW)->i32;
+        fn ExtractIconExW(file:*const u16,index:i32,large:*mut Hwnd,small:*mut Hwnd,count:u32)->u32;
+    }
+    #[link(name="kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name:*const u16)->Hwnd;
+        fn CreateMutexW(attrs:*const core::ffi::c_void,initial:i32,name:*const u16)->Hwnd;
+        fn GetLastError()->u32;
+        fn SetLastError(code:u32);
+        fn GetCurrentProcessId()->u32;
+    }
+    fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
+    const WM_TRAY:u32=0x8000+1;
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
         if should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst)){
             ShowWindow(h,0); return 0;
