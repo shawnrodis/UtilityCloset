@@ -1670,50 +1670,175 @@ fn apply_welcome_experience(on: bool) -> bool {
 /// Per-app tray promotion: Windows 11 keeps an IsPromoted flag
 /// per icon under NotifyIconSettings, and a demoted app stays in
 /// the overflow even with EnableAutoTray=0. Set every entry.
-fn apply_tray_promotion(on: bool) -> bool {
-    let value = if on { 1 } else { 0 };
-    let script = format!(
-        "$base = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings'; \
-         if (Test-Path $base) {{ Get-ChildItem $base | ForEach-Object {{ \
-           New-ItemProperty -Path $_.PsPath -Name IsPromoted -Value {value} -PropertyType DWord -Force | Out-Null }} }}; 'done'"
-    );
-    run_ps(&script).is_ok()
+///
+/// The app runs elevated; if that elevation is a different admin
+/// account, HKCU is that account's hive, not the interactive
+/// user's, and promotion lands where Explorer never looks (the
+/// Dec 26 field log: audit "0 of 0" while the overflow chevron
+/// sat full). Resolve the hive that actually holds entries:
+/// HKCU first, else the HKU\<SID> with the most entries.
+fn tray_notify_base() -> String {
+    const SUFFIX: &str =
+        r"\Software\Microsoft\Windows\CurrentVersion\Explorer\NotifyIconSettings";
+    let hkcu = format!("HKCU{SUFFIX}");
+    if !tray_entry_names(&hkcu).is_empty() {
+        return hkcu;
+    }
+    if let Ok(out) = new_cmd("reg").args(["query", "HKU"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut best: Option<(usize, String)> = None;
+        for line in text.lines() {
+            let t = line.trim();
+            // Real user SIDs only (skip _Classes and system hives).
+            if let Some(sid) = t.strip_prefix(r"HKEY_USERS\") {
+                if sid.starts_with("S-1-5-21-") && !sid.ends_with("_Classes") {
+                    let base = format!(r"HKU\{sid}{SUFFIX}");
+                    let n = tray_entry_names(&base).len();
+                    if n > 0 && best.as_ref().map(|(b, _)| n > *b).unwrap_or(true) {
+                        best = Some((n, base));
+                    }
+                }
+            }
+        }
+        if let Some((_, base)) = best {
+            return base;
+        }
+    }
+    hkcu
 }
 
-/// Parse `reg query ...\NotifyIconSettings /s /v IsPromoted`
-/// output into (total, promoted).
-fn parse_tray_promotion_counts(text: &str) -> (usize, usize) {
-    let mut total = 0usize;
-    let mut promoted = 0usize;
+/// Subkey names directly under NotifyIconSettings. Counting only
+/// entries that already carry an IsPromoted value made the old
+/// audit vacuous ("0 of 0 promoted" passed, watcher no-oped):
+/// a fresh icon has no value at all, which Windows treats as
+/// hidden in the overflow.
+fn tray_entry_names(base: &str) -> Vec<String> {
+    parse_tray_entry_names(
+        &new_cmd("reg")
+            .args(["query", base])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default(),
+    )
+}
+
+fn parse_tray_entry_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
     for line in text.lines() {
         let t = line.trim();
-        if t.starts_with("IsPromoted") && t.contains("REG_DWORD") {
-            total += 1;
-            if t.split_whitespace().last().map(|v| v == "0x1" || v == "1").unwrap_or(false) {
-                promoted += 1;
+        if t.starts_with("HKEY_") {
+            if let Some((_, leaf)) = t.rsplit_once('\\') {
+                if leaf != "NotifyIconSettings" {
+                    names.push(leaf.to_string());
+                }
             }
         }
     }
-    (total, promoted)
+    names
+}
+
+/// Prior IsPromoted values recorded before first promotion, so
+/// turning the toggle off restores what was there instead of
+/// demoting everything. Absent value recorded as null.
+fn tray_promotion_backup_path() -> PathBuf {
+    update_state_path().with_file_name("tray-promotion-backup.json")
+}
+
+fn load_tray_backup() -> std::collections::BTreeMap<String, Option<u32>> {
+    std::fs::read_to_string(tray_promotion_backup_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn apply_tray_promotion(on: bool) -> bool {
+    let base = tray_notify_base();
+    let names = tray_entry_names(&base);
+    if names.is_empty() {
+        return false;
+    }
+    let mut ok = true;
+    if on {
+        // Record prior values once per entry (watcher-added
+        // entries get recorded on the tick that promotes them).
+        let mut backup = load_tray_backup();
+        let mut changed = false;
+        for name in &names {
+            if !backup.contains_key(name) {
+                backup.insert(
+                    name.clone(),
+                    reg_dword(&format!(r"{base}\{name}"), "IsPromoted"),
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(dir) = tray_promotion_backup_path().parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(text) = serde_json::to_string(&backup) {
+                let _ = atomic_write(&tray_promotion_backup_path(), &text);
+            }
+        }
+        for name in &names {
+            if !reg_add(&format!(r"{base}\{name}"), "IsPromoted", "REG_DWORD", "1") {
+                ok = false;
+            }
+        }
+    } else {
+        let backup = load_tray_backup();
+        for name in &names {
+            match backup.get(name) {
+                Some(Some(v)) => {
+                    if !reg_add(
+                        &format!(r"{base}\{name}"),
+                        "IsPromoted",
+                        "REG_DWORD",
+                        &v.to_string(),
+                    ) {
+                        ok = false;
+                    }
+                }
+                Some(None) => {
+                    let _ = new_cmd("reg")
+                        .args(["delete", &format!(r"{base}\{name}"), "/v", "IsPromoted", "/f"])
+                        .output();
+                }
+                // Never recorded (appeared while off): leave it.
+                None => {}
+            }
+        }
+    }
+    ok
+}
+
+/// Parse `reg query ...\NotifyIconSettings /s /v IsPromoted`
+/// output into how many entries carry IsPromoted=1.
+fn parse_tray_promoted_count(text: &str) -> usize {
+    text.lines()
+        .map(|l| l.trim())
+        .filter(|t| {
+            t.starts_with("IsPromoted")
+                && t.contains("REG_DWORD")
+                && t.split_whitespace().last().map(|v| v == "0x1" || v == "1").unwrap_or(false)
+        })
+        .count()
 }
 
 /// (total entries, promoted entries) under NotifyIconSettings.
-/// One reg.exe spawn instead of a PowerShell launch — the tray
-/// watcher runs this every minute for as long as the app lives.
+/// Total is every registered icon, promoted or not — an entry
+/// with no IsPromoted value is hidden, not nonexistent.
 fn tray_promotion_counts() -> (usize, usize) {
-    match new_cmd("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\NotifyIconSettings",
-            "/s",
-            "/v",
-            "IsPromoted",
-        ])
+    let base = tray_notify_base();
+    let total = tray_entry_names(&base).len();
+    let promoted = match new_cmd("reg")
+        .args(["query", &base, "/s", "/v", "IsPromoted"])
         .output()
     {
-        Ok(o) => parse_tray_promotion_counts(&String::from_utf8_lossy(&o.stdout)),
-        Err(_) => (0, 0),
-    }
+        Ok(o) => parse_tray_promoted_count(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => 0,
+    };
+    (total, promoted.min(total))
 }
 
 fn tray_checks(on: bool, auto_tray_off: bool, total: usize, promoted: usize) -> Vec<(String, bool, String)> {
@@ -1726,8 +1851,18 @@ fn tray_checks(on: bool, auto_tray_off: bool, total: usize, promoted: usize) -> 
         ),
         (
             "Per-app promotion".to_string(),
-            if on { promoted == total } else { promoted == 0 },
-            format!("{promoted} of {total} tray icons promoted (IsPromoted)"),
+            // On: every entry promoted, and zero entries found is
+            // a failure (wrong hive / enumeration), never a pass.
+            // Off: prior values restored, which may legitimately
+            // include promoted icons, so no count verdict.
+            if on { total > 0 && promoted == total } else { true },
+            if on && total == 0 {
+                "no NotifyIconSettings entries found — wrong user hive or enumeration failed".to_string()
+            } else if on {
+                format!("{promoted} of {total} tray icons promoted (IsPromoted)")
+            } else {
+                format!("{promoted} of {total} tray icons promoted (prior values restored)")
+            },
         ),
     ]
 }
@@ -2244,8 +2379,12 @@ fn watch_tray_json() -> serde_json::Value {
         return serde_json::json!({"ok": true, "promoted_now": 0, "log": []});
     }
     let (total, promoted) = tray_promotion_counts();
-    if total == 0 || promoted >= total {
+    if promoted >= total && total > 0 {
         return serde_json::json!({"ok": true, "promoted_now": 0, "total": total, "promoted": promoted, "log": []});
+    }
+    if total == 0 {
+        return serde_json::json!({"ok": false, "promoted_now": 0, "total": 0, "promoted": 0,
+            "log": ["Tray watcher: no NotifyIconSettings entries found (wrong user hive?) — cannot enforce show-all.".to_string()]});
     }
     let ok = apply_tray_promotion(true);
     let (total2, promoted2) = tray_promotion_counts();
@@ -3428,6 +3567,16 @@ fn build_update_bat(
     let current_exe = current_exe.replace('"', "");
     let version = version.replace('"', "");
     let tray_arg = if relaunch_tray { " --tray" } else { "" };
+    // The NSIS installer is 32-bit and lands in Program Files
+    // (x86); hardcoding %ProgramFiles% here made the proof check
+    // read a stale/absent marker and roll back good installs
+    // (field log Dec 26: "install failed (rc=0); rolling back").
+    // Derive the install dir from the running exe instead.
+    let instdir = std::path::Path::new(&current_exe)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| r"%ProgramFiles%\UtilityCloset".to_string());
     // start /wait either way: the installer is a GUI-subsystem
     // exe, so a bare invocation returns immediately and the
     // proof/relaunch below would race the install. /S keeps the
@@ -3440,7 +3589,7 @@ fn build_update_bat(
     format!(
         "@echo off\r\n\
          setlocal\r\n\
-         set \"INSTDIR=%ProgramFiles%\\UtilityCloset\"\r\n\
+         set \"INSTDIR={instdir}\"\r\n\
          set \"BACKUP=%APPDATA%\\UtilityCloset\\rollback\"\r\n\
          set \"RESULT=%APPDATA%\\UtilityCloset\\update-result.txt\"\r\n\
          if not exist \"%APPDATA%\\UtilityCloset\" mkdir \"%APPDATA%\\UtilityCloset\"\r\n\
@@ -3497,10 +3646,20 @@ fn build_rollback_bat(current_exe: &str, backup_path: &str, relaunch_tray: bool)
     let current_exe = current_exe.replace('"', "");
     let backup_path = backup_path.replace('"', "");
     let tray_arg = if relaunch_tray { " --tray" } else { "" };
+    // The NSIS installer is 32-bit and lands in Program Files
+    // (x86); hardcoding %ProgramFiles% here made the proof check
+    // read a stale/absent marker and roll back good installs
+    // (field log Dec 26: "install failed (rc=0); rolling back").
+    // Derive the install dir from the running exe instead.
+    let instdir = std::path::Path::new(&current_exe)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| r"%ProgramFiles%\UtilityCloset".to_string());
     format!(
         "@echo off\r\n\
          setlocal\r\n\
-         set \"INSTDIR=%ProgramFiles%\\UtilityCloset\"\r\n\
+         set \"INSTDIR={instdir}\"\r\n\
          set \"BACKUP={backup_path}\"\r\n\
          set \"RESULT=%APPDATA%\\UtilityCloset\\update-result.txt\"\r\n\
          timeout /t 2 /nobreak >nul\r\n\
@@ -4325,6 +4484,19 @@ mod tests {
         assert!(tray_checks(false, false, 12, 0).iter().all(|(_, ok, _)| *ok));
         let c = tray_checks(true, true, 12, 9);
         assert!(c[0].1 && !c[1].1);
+        // Zero entries found must fail, never vacuously pass.
+        let z = tray_checks(true, true, 0, 0);
+        assert!(!z[1].1, "{}", z[1].2);
+        // Off restores prior values; promoted leftovers are fine.
+        assert!(tray_checks(false, false, 12, 3).iter().all(|(_, ok, _)| *ok));
+    }
+
+    #[test]
+    fn tray_entry_names_counts_every_registered_icon() {
+        let text = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings\r\n\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings\\123456789\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings\\987654321\r\n";
+        assert_eq!(parse_tray_entry_names(text), vec!["123456789", "987654321"]);
+        let vals = "    IsPromoted    REG_DWORD    0x1\r\n    IsPromoted    REG_DWORD    0x0\r\n";
+        assert_eq!(parse_tray_promoted_count(vals), 1);
     }
 
     #[test]
@@ -4772,8 +4944,8 @@ mod tests {
     #[test]
     fn tray_promotion_counts_parse_reg_output() {
         let text = "HKEY_CURRENT_USER\\...\\NotifyIconSettings\\111\r\n    IsPromoted    REG_DWORD    0x1\r\n\r\nHKEY_CURRENT_USER\\...\\222\r\n    IsPromoted    REG_DWORD    0x0\r\n    ExecutablePath    REG_SZ    C:\\x.exe\r\n";
-        assert_eq!(parse_tray_promotion_counts(text), (2, 1));
-        assert_eq!(parse_tray_promotion_counts(""), (0, 0));
+        assert_eq!(parse_tray_promoted_count(text), 1);
+        assert_eq!(parse_tray_promoted_count(""), 0);
     }
 
     #[test]

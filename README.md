@@ -44,6 +44,17 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-26: "Always show all taskbar tray icons" is
+enforced properly — every registered icon counts (one with no
+IsPromoted value is hidden, not nonexistent; the old audit
+passed vacuously at "0 of 0" and the watcher never acted), the
+interactive user's hive is resolved when elevation lands in a
+different account, the watcher re-promotes every 30 seconds,
+and turning it off restores each icon's previous setting. Also
+fixed the update helper rolling back good installs: it checked
+for the new build under Program Files while the installer lands
+in Program Files (x86).
+
 Patched 2026-12-24: failed-install guard — if the installer
 exits cleanly but the new build cannot be proven landed (its
 version marker is missing, unchanged, or wrong), the previous
