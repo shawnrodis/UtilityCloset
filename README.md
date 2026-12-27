@@ -54,7 +54,10 @@ Uncaught errors and Rust panics (contained at every FFI export)
 write a timestamped UtilityCloset-crash-<timestamp>.log —
 version, error, stack/backtrace, recent log tail, never
 overwritten — into your real Downloads folder. Log redaction
-also no longer recompiles its patterns per line. Same v1.2.6,
+also no longer recompiles its patterns per line. Send log on
+the Log page opens a prefilled GitHub issue with the newest
+sanitized log lines — you review and submit it yourself;
+nothing uploads automatically. Same v1.2.6,
 rebuilt in place; the in-app update check offers it as a
 patched build.
 

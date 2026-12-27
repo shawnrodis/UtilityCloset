@@ -382,3 +382,85 @@ class DiagnosticsLog {
     }
   }
 }
+
+// "Send log" (Log page): a prefilled GitHub issue draft opened
+// in the browser. The app uploads nothing and holds no token —
+// the user reviews the draft and submits it themselves. The
+// log rides in the URL, so only the newest lines that fit a
+// conservative length budget go in. Lines get redactSensitive
+// again plus credential/IP/camera-URL redaction, even though
+// the persistent log was already redacted at write time.
+final RegExp _sendSecretRe = RegExp(
+    r'(password|passwd|token|secret|authorization|api[_-]?key)[^\s]*',
+    caseSensitive: false);
+final RegExp _sendRtspRe =
+    RegExp(r'rtsp://[^\s"' "'" r']+', caseSensitive: false);
+final RegExp _sendUserinfoRe = RegExp(r'://[^/\s:@]+:[^/\s@]+@');
+final RegExp _sendIpv4Re = RegExp(r'\b(\d{1,3}\.){3}\d{1,3}\b');
+
+String _sanitizeForSend(String line) {
+  var s = redactSensitive(line);
+  s = s.replaceAllMapped(_sendSecretRe, (m) => '${m.group(1)}=<redacted>');
+  s = s.replaceAll(_sendRtspRe, 'rtsp://[redacted]');
+  s = s.replaceAll(_sendUserinfoRe, '://[redacted]@');
+  s = s.replaceAllMapped(_sendIpv4Re,
+      (m) => m.group(0) == '127.0.0.1' ? m.group(0)! : '[ip]');
+  return s.replaceAll('```', "'''");
+}
+
+/// Prefilled new-issue URL carrying the tail of [log]. The
+/// encoded URL never exceeds 6000 characters — safe for every
+/// browser/handler in the chain, still dozens of log lines.
+String sendLogIssueUrl(String log, String version) {
+  const maxUrl = 6000;
+  final base = 'https://github.com/shawnrodis/UtilityCloset/issues/new'
+      '?title=${Uri.encodeComponent('Log report (Utility Closet $version)')}'
+      '&body=';
+  String body(String tail, bool truncated) =>
+      'What happened:\n\n\n---\n'
+      'Utility Closet $version\n'
+      'OS: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n\n'
+      'Diagnostics log${truncated ? ' (newest lines only — Copy Log grabs the full log)' : ''}:\n'
+      '```\n$tail\n```\n';
+  final lines = log.split('\n').map(_sanitizeForSend).toList();
+  if (lines.isEmpty || (lines.length == 1 && lines.single.isEmpty)) {
+    lines
+      ..clear()
+      ..add('(log is empty)');
+  }
+  final kept = <String>[];
+  var truncated = false;
+  for (final line in lines.reversed) {
+    final trial = <String>[line, ...kept].join('\n');
+    if (base.length + Uri.encodeComponent(body(trial, true)).length <=
+        maxUrl) {
+      kept.insert(0, line);
+    } else {
+      truncated = true;
+      if (kept.isEmpty) {
+        // One line alone overflows: keep its tail.
+        var tail = line;
+        while (tail.isNotEmpty &&
+            base.length + Uri.encodeComponent(body(tail, true)).length >
+                maxUrl) {
+          tail = tail.substring(tail.length ~/ 8 + 1);
+        }
+        return '$base${Uri.encodeComponent(body(tail, true))}';
+      }
+      break;
+    }
+  }
+  if (kept.length < lines.length) truncated = true;
+  return '$base${Uri.encodeComponent(body(kept.join('\n'), truncated))}';
+}
+
+/// Short update fingerprint (name@updated digest=prefix) for
+/// log lines: identifies the exact build without a huge line.
+String fingerprintShort(String fp) {
+  if (fp.isEmpty) return 'none recorded';
+  final parts = fp.split('|');
+  if (parts.length != 4) return fp.length > 80 ? fp.substring(0, 80) : fp;
+  final digest = parts[3].replaceFirst('sha256:', '');
+  final short = digest.length > 12 ? digest.substring(0, 12) : digest;
+  return '${parts[0]}@${parts[2]} digest=$short';
+}

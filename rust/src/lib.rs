@@ -4114,7 +4114,12 @@ fn rollback_backup_path() -> PathBuf {
 }
 
 fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value {
-    let failed = || serde_json::json!({ "available": false, "status": "check_failed" });
+    // Check failure, with the error code/reason for the log:
+    // "couldn't reach GitHub" alone cannot tell a 403 rate
+    // limit from a DNS failure from a TLS error.
+    let failed_with = |error: String| serde_json::json!({
+        "available": false, "status": "check_failed", "error": error
+    });
     // One client for the life of the process: periodic checks
     // reuse the TLS session instead of rebuilding it every time.
     static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
@@ -4127,7 +4132,7 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
             .ok()
     }) {
         Some(c) => c,
-        None => return failed(),
+        None => return failed_with("http client build failed".into()),
     };
     let v: serde_json::Value = match client
         .get(format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest"))
@@ -4136,13 +4141,17 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
     {
         Ok(r) if r.status().is_success() => match r.json() {
             Ok(v) => v,
-            Err(_) => return failed(),
+            Err(e) => return failed_with(format!("bad release JSON: {e}")),
         },
-        _ => return failed(),
+        Ok(r) => return failed_with(format!("GitHub HTTP {}", r.status().as_u16())),
+        Err(e) => return failed_with(format!(
+            "network error{}: {e}",
+            e.status().map(|s| format!(" HTTP {}", s.as_u16()))
+                .unwrap_or_default())),
     };
     let tag = v["tag_name"].as_str().unwrap_or("").to_string();
     if tag.is_empty() {
-        return failed();
+        return failed_with("release has no tag".into());
     }
     let version = tag.trim_start_matches('v').to_string();
     let want = expected_asset_name(&version);
@@ -4150,10 +4159,12 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
     let asset = assets.iter().find(|a| {
         a.get("name").and_then(|n| n.as_str()).map(|n| n == want).unwrap_or(false)
     });
-    let Some(a) = asset else { return failed() };
+    let Some(a) = asset else {
+        return failed_with(format!("release {tag} has no {want} asset"));
+    };
     let url = a.get("browser_download_url").and_then(|u| u.as_str()).unwrap_or("").to_string();
     if url.is_empty() {
-        return failed();
+        return failed_with("asset has no download URL".into());
     }
     let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
     let updated_at = a.get("updated_at").and_then(|s| s.as_str()).unwrap_or("").to_string();

@@ -118,6 +118,43 @@ Duration backgroundPacingDelay({
 // Persistent diagnostics log (lib/diagnostics.dart): mirrors
 // the Log page, redacted, rotating, always on.
 final DiagnosticsLog diag = DiagnosticsLog();
+final DateTime _sessionStartedAt = DateTime.now();
+
+/// Session-end marker: a session start with no matching end
+/// means crash/kill/power loss.
+void _sessionEnd(String reason) {
+  diag.log('session end: reason=$reason '
+      'uptime=${DateTime.now().difference(_sessionStartedAt).inSeconds}s');
+  diag.flush();
+}
+
+/// GPU name + driver via WMI, fire-and-forget after startup:
+/// Flutter does not expose its rendering adapter, and display
+/// reports need the GPU. Failure logs the exit/error code.
+Future<void> _logGpu() async {
+  try {
+    final r = await Process.run('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      r'Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) driver=$($_.DriverVersion)" }',
+    ]);
+    final lines = r.stdout
+        .toString()
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (r.exitCode == 0 && lines.isNotEmpty) {
+      diag.log('gpu: ${lines.join('; ')}');
+    } else {
+      diag.log('gpu: probe failed exit_code=${r.exitCode}');
+    }
+  } catch (e) {
+    diag.log('gpu: probe failed error=$e');
+  }
+  diag.flush();
+}
 final CrashThrottle _crashThrottle = CrashThrottle();
 
 File _diagnosticsFile() {
@@ -189,7 +226,8 @@ void main(List<String> args) {
 
 void _mainInner(List<String> args) {
   startMinimizedToTray = args.contains('--tray');
-  diag.log('launch v$appVersion on ${Platform.operatingSystem} '
+  diag.log('session start: Utility Closet v$appVersion pid=$pid '
+      'on ${Platform.operatingSystem} '
       '${Platform.operatingSystemVersion}, '
       'exe ${p.basename(Platform.resolvedExecutable)}, '
       'locale ${Platform.localeName}, '
@@ -200,8 +238,8 @@ void _mainInner(List<String> args) {
   // window (a --tray launch exits quietly) instead of opening
   // another copy with its own tray icon.
   if (!RustBridge.claimSingleInstance(tray: startMinimizedToTray)) {
-    diag.log('second launch: existing instance focused, exiting');
-    diag.flush();
+    diag.log('second launch: existing instance focused');
+    _sessionEnd('second-launch');
     exit(0);
   }
   // Reconcile any pending update before the UI starts, so a
@@ -217,8 +255,8 @@ void _mainInner(List<String> args) {
         relaunchTray: startMinimizedToTray);
     if (r['action'] == 'rollback' && r['spawned'] == true) {
       diag.log('update: landed build crashed before first-launch '
-          'proof; rollback helper spawned, exiting');
-      diag.flush();
+          'proof; rollback helper spawned');
+      _sessionEnd('update-rollback');
       exit(0);
     }
     if (r['action'] != null && r['action'] != 'none') {
@@ -496,8 +534,7 @@ class _ClosetHomeState extends State<ClosetHome>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    diag.log('window closing (dispose)');
-    diag.flush();
+    _sessionEnd('window-closing');
     _trayPoll?.cancel();
     _watchTimer?.cancel();
     _updateTimer?.cancel();
@@ -617,6 +654,7 @@ class _ClosetHomeState extends State<ClosetHome>
           'startup reads ${startupSw.elapsedMilliseconds} ms).');
       _logDisplay('startup');
       diag.flush();
+      unawaited(_logGpu());
       await Future.wait([_initTray(), _loadChangelog()]);
       // Startup completed on this build: if it just landed from
       // an update, that is its first-launch proof — record it,
@@ -678,8 +716,7 @@ class _ClosetHomeState extends State<ClosetHome>
           diag.log('foreground fullscreen: $fullscreen');
         }
         if (r['event'] == 'quit') {
-          diag.log('quit from tray');
-          diag.flush();
+          _sessionEnd('tray-quit');
           exit(0);
         }
         // Reopening from the tray counts as an opening: re-check
@@ -791,6 +828,8 @@ class _ClosetHomeState extends State<ClosetHome>
       // report it, a landed build owing proof is picked up here
       // so startup completion still proves it this launch.
       if (r['awaiting_proof'] == true) firstLaunchProofPending = true;
+      diag.log('fleet: Utility Closet v$appVersion '
+          'fingerprint=${fingerprintShort((r['installed_fingerprint'] ?? '').toString())}');
       final last = (r['last_result'] ?? '').toString();
       if (last.isNotEmpty) _logLine('Update: $last.');
       final helper = (r['helper_result'] ?? '').toString();
@@ -841,7 +880,7 @@ class _ClosetHomeState extends State<ClosetHome>
             '${checkSw.elapsedMilliseconds} ms): v${r['version']} '
             '${r['patch'] == true ? 'patched build' : 'newer version'}, '
             'asset ${r['asset_name']} ${r['asset_size']} bytes, '
-            'digest ${((r['asset_digest'] ?? '').toString().length > 19 ? (r['asset_digest']).toString().substring(0, 19) : (r['asset_digest'] ?? 'none'))}');
+            'fingerprint=${fingerprintShort((r['fingerprint'] ?? '').toString())}');
         _diag('Auto-update: v${r['version']} found · ${_clock(DateTime.now())}');
         if (manual) _manualInstallPending = true;
         // A periodic check must not lose a manual install that
@@ -877,12 +916,16 @@ class _ClosetHomeState extends State<ClosetHome>
               'Auto-update: on · checked ${_clock(DateTime.now())} · up to date');
           diag.log('update check ($checkTrigger, '
               '${checkSw.elapsedMilliseconds} ms): up to date '
-              'v$appVersion');
+              'v$appVersion '
+              'fingerprint=${fingerprintShort((r['fingerprint'] ?? '').toString())}');
         }
       } else {
         _updateFailures++;
         final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
         _diag('Auto-update: check failed · retry in ~$retry min');
+        diag.log('update check ($checkTrigger, '
+            '${checkSw.elapsedMilliseconds} ms): failed '
+            'error=${r['error'] ?? r['status']}');
         _logLine(
             "Update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms; couldn't reach GitHub); retrying in ~$retry min with backoff.");
       }
@@ -957,7 +1000,10 @@ class _ClosetHomeState extends State<ClosetHome>
           silent: false,
           version: (info['version'] ?? '').toString(),
           relaunchTray: !_windowVisible);
-      if (launched['ok'] == true) exit(0);
+      if (launched['ok'] == true) {
+        _sessionEnd('update-install');
+        exit(0);
+      }
       throw StateError('Installer launch failed');
     } catch (e) {
       _logLine('ERROR: manual installer failed: $e');
@@ -1143,6 +1189,7 @@ class _ClosetHomeState extends State<ClosetHome>
       // failure (including exit 0 with an unproven marker), and
       // relaunches preserving tray state. The backup is kept
       // until the new build proves its first launch.
+      _sessionEnd('update-install');
       exit(0);
     } catch (e) {
       _setProgress('', 0);
@@ -2681,13 +2728,42 @@ class _ClosetHomeState extends State<ClosetHome>
 
   Widget _pageLog() {
     return _card('Log', [
-      FilledButton(
-          onPressed: () async {
-            await Clipboard.setData(ClipboardData(text: _log));
-            _logLine('Log copied to clipboard. Persistent log: '
-                'utilitycloset-diagnostics.log in %APPDATA%\\UtilityCloset.');
-          },
-          child: const Text('Copy Log')),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        FilledButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: _log));
+              _logLine('Log copied to clipboard. Persistent log: '
+                  'utilitycloset-diagnostics.log in %APPDATA%\\UtilityCloset.');
+            },
+            child: const Text('Copy Log')),
+        FilledButton(
+            onPressed: () async {
+              // Draft only: the browser opens a prefilled
+              // GitHub issue with the newest (redacted) log
+              // lines; reviewing and submitting are the
+              // user's call. Nothing uploads from here.
+              final url = sendLogIssueUrl(diag.readAll(), appVersion);
+              try {
+                await Process.start(
+                    'rundll32', ['url.dll,FileProtocolHandler', url]);
+                _logLine('GitHub issue draft opened with the log '
+                    'tail — review it there, then submit.');
+              } catch (_) {
+                _logLine('Could not open a browser for the issue '
+                    'draft. Copy Log and paste it into a new issue '
+                    'at github.com/shawnrodis/UtilityCloset/issues.');
+              }
+            },
+            child: const Text('Send log')),
+      ]),
+      const Padding(
+        padding: EdgeInsets.only(top: 6),
+        child: Text(
+            'Send log opens a prefilled GitHub issue with the newest '
+            'log lines for you to review and submit — nothing is '
+            'sent automatically.',
+            style: TextStyle(fontSize: 12)),
+      ),
       const SizedBox(height: 8),
       SizedBox(
         height: (MediaQuery.of(context).size.height /

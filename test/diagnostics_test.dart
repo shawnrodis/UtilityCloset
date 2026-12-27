@@ -10,6 +10,8 @@ import 'package:utility_closet_flutter/diagnostics.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  sendLogTests();
+  fingerprintTests();
   group('trimLogToCap', () {
     test('content under the cap is unchanged', () {
       expect(trimLogToCap('a\nb\n', 1024), 'a\nb\n');
@@ -193,6 +195,47 @@ void main() {
       expect(t.allow('a', now.add(const Duration(seconds: 5))), isFalse);
       expect(t.allow('b', now), isTrue);
       expect(t.allow('c', now), isFalse);
+    });
+  });
+}
+
+void sendLogTests() {
+  group('sendLogIssueUrl', () {
+    test('keeps newest lines within the URL budget', () {
+      final log = List.generate(
+              500, (i) => '2026-12-27 event number $i with some detail text')
+          .join('\n');
+      final url = sendLogIssueUrl(log, '1.2.6');
+      expect(url.length, lessThanOrEqualTo(6000));
+      expect(
+          url,
+          startsWith(
+              'https://github.com/shawnrodis/UtilityCloset/issues/new?title='));
+      expect(url, contains('event%20number%20499'));
+      expect(url, isNot(contains('event%20number%200%20')));
+      expect(url, contains('newest%20lines%20only'));
+    });
+
+    test('redacts again and handles empty', () {
+      final url = sendLogIssueUrl(
+          r'login token=abc123 from 192.168.1.50 at C:\Users\someone\file',
+          '1.2.6');
+      expect(url, isNot(contains('abc123')));
+      expect(url, isNot(contains('192.168')));
+      expect(url, isNot(contains('someone')));
+      expect(sendLogIssueUrl('', '1.2.6'), contains('log%20is%20empty'));
+    });
+  });
+}
+
+void fingerprintTests() {
+  group('fingerprintShort', () {
+    test('names asset, update time and digest prefix', () {
+      expect(
+          fingerprintShort(
+              'UtilityCloset-Setup-v1.2.6.exe|123|2026-12-27T00:00:00Z|sha256:abcdef0123456789'),
+          'UtilityCloset-Setup-v1.2.6.exe@2026-12-27T00:00:00Z digest=abcdef012345');
+      expect(fingerprintShort(''), 'none recorded');
     });
   });
 }
