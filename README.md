@@ -44,6 +44,8 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-27: tray readback no longer trusts the bulk registry dump for absent verdicts — probe proved IsPromoted writes landed (direct query 0x1 in both views) while bulk readback reported 71 of 99 forever. Parser is token-based (REG_EXPAND_SZ paths included) and every parser-absent entry is verified by direct per-entry query before counting. Probe and Explorer-stop escalation removed; watcher does plain writes only, Explorer restarts once after a toggle for immediate effect.
+
 Patched 2026-12-26: tray promotion now forces the 64-bit
 registry view (/reg:64) for every NotifyIconSettings query,
 write, and delete. The app is a 32-bit build, so its plain

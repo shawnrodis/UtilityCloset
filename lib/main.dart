@@ -1549,15 +1549,15 @@ class _ClosetHomeState extends State<ClosetHome> {
   Future<void> _toggleTray(bool on) => _runBusy(() async {
         _ownDialog();
         _setProgress('Tray icons: applying (Explorer restarts)…', 0.5);
-        // The Rust apply is Explorer-aware: it stops Explorer,
-        // writes IsPromoted, verifies readback, restarts
-        // Explorer, and re-verifies — Explorer otherwise
-        // rewrites promotion from memory over external writes.
+        // Rust writes IsPromoted and verifies by direct
+        // per-entry readback; Explorer restarts once after
+        // for immediate effect.
         // Success is partial-tolerant (some entries may stay
         // unpromoted and are named in the Log); the strict
         // all-promoted verdict lives in Audit.
         final r = await RustBridge.applyTray(on);
         _logLines(r['log']);
+        if (r['ok'] == true) await RustBridge.restartExplorer();
         final checks = (r['checks'] as List? ?? const [])
             .map((c) => Map<String, dynamic>.from(c as Map))
             .toList();
@@ -1580,7 +1580,7 @@ class _ClosetHomeState extends State<ClosetHome> {
               'Checked after applying:\n\n${lines.join('\n')}' +
                   (allOk
                       ? ''
-                      : '\n\nSome entries stayed unpromoted even with Explorer stopped for the write; they are named in the Log. Audit keeps flagging this until every icon is promoted. The watcher retries when the stuck set changes.'));
+                      : '\n\nSome entries stayed unpromoted; they are named in the Log. Audit keeps flagging this until every icon is promoted. The watcher retries silently.'));
         } else {
           await _surfaceFailure(
               'Tray icons change failed',

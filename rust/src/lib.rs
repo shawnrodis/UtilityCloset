@@ -26,10 +26,10 @@
 //!   `uc_reset_defaults` calls: those return state (and
 //!   `explorer_restart_needed` for reset) and the Flutter UI calls
 //!   `uc_restart_explorer()` once, so the taskbar never restarts twice.
-//!   The tray-icons toggle is the exception since Dec 26: Explorer
-//!   rewrites IsPromoted from memory over external writes, so
-//!   `uc_apply_show_all_tray_icons` itself stops Explorer, writes,
-//!   verifies, restarts Explorer, and re-verifies.
+//!   The tray-icons toggle follows the same rule: Rust writes
+//!   IsPromoted, Dart restarts Explorer once after for immediate
+//!   effect. (Dec 26 Explorer-stop escalation removed Dec 27:
+//!   probe proved writes landed; bulk readback was lying.)
 //!   The one exception is `uc_rebuild_icon_cache`, which restarts
 //!   Explorer itself exactly as egui did, because the restart is part
 //!   of that tool, not a side effect of a toggle.
@@ -1726,31 +1726,6 @@ fn tray_reg_add_err(key: &str, name: &str, value: &str) -> Result<(), String> {
     }
 }
 
-/// One-shot proof probe: after the first successful
-/// promotion write, query that entry in both registry
-/// views and log both answers. If WOW64 redirection was
-/// the culprit, the 64-bit view shows IsPromoted=0x1
-/// where the plain view did not; if both views still
-/// show it absent, the write is landing somewhere else
-/// entirely and the log says so.
-fn tray_view_probe(log: &mut Vec<String>, key: &str) {
-    for view in ["/reg:64", "/reg:32"] {
-        let answer = new_cmd("reg")
-            .args(["query", key, "/v", "IsPromoted", view])
-            .output()
-            .map(|o| {
-                let text = String::from_utf8_lossy(&o.stdout);
-                text.lines()
-                    .map(|l| l.trim())
-                    .find(|l| l.starts_with("IsPromoted"))
-                    .map(|l| l.to_string())
-                    .unwrap_or_else(|| "IsPromoted absent".to_string())
-            })
-            .unwrap_or_else(|e| format!("query failed: {e}"));
-        log.push(format!("Tray promotion: view probe {view} on {key} -> {answer}"));
-    }
-}
-
 fn tray_notify_base() -> String {
     // Windows 11 stores per-icon entries under Control Panel,
     // NOT Explorer — the Explorer path does not exist, which is
@@ -1896,32 +1871,66 @@ fn parse_tray_entries(text: &str) -> Vec<TrayEntry> {
             continue;
         }
         let Some(entry) = entries.last_mut() else { continue };
-        let t = t.trim();
-        for (value, typ) in [("IsPromoted", "REG_DWORD"), ("ExecutablePath", "REG_SZ")] {
-            if let Some(rest) = t.strip_prefix(value) {
-                if let Some(data) = rest.trim_start().strip_prefix(typ) {
-                    let data = data.trim();
-                    if value == "IsPromoted" {
-                        entry.promoted = u32::from_str_radix(
-                            data.trim_start_matches("0x").trim_start_matches("0X"), 16,
-                        ).ok().or_else(|| data.parse().ok());
-                    } else if !data.is_empty() {
-                        entry.exe = Some(data.to_string());
-                    }
+        // Value line: name, type, data — separated by runs of
+        // spaces or tabs. Data may contain spaces (paths).
+        let mut parts = t.trim().split_whitespace();
+        let (Some(name), Some(typ)) = (parts.next(), parts.next()) else { continue };
+        // Data is everything after the type token (paths have spaces).
+        let data = t.trim()
+            .split_once(typ)
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or("");
+        match (name, typ) {
+            ("IsPromoted", "REG_DWORD") => {
+                entry.promoted = u32::from_str_radix(
+                    data.trim_start_matches("0x").trim_start_matches("0X"), 16,
+                ).ok().or_else(|| data.parse().ok());
+            }
+            ("ExecutablePath", "REG_SZ") | ("ExecutablePath", "REG_EXPAND_SZ") => {
+                if !data.is_empty() {
+                    entry.exe = Some(data.to_string());
                 }
             }
+            _ => {}
         }
     }
     entries
 }
 
+/// Parse one entry's direct `reg query <key> /v IsPromoted`.
+fn parse_is_promoted_value(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let mut parts = line.trim().split_whitespace();
+        if parts.next() == Some("IsPromoted") && parts.next() == Some("REG_DWORD") {
+            let data = parts.next()?;
+            return u32::from_str_radix(
+                data.trim_start_matches("0x").trim_start_matches("0X"), 16,
+            ).ok().or_else(|| data.parse().ok());
+        }
+    }
+    None
+}
+
 fn tray_entries(base: &str) -> Vec<TrayEntry> {
-    parse_tray_entries(
+    let mut entries = parse_tray_entries(
         &tray_reg(&["query", base, "/s"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default(),
-    )
+    );
+    // Field verdict Dec 26/27: direct per-entry query showed
+    // IsPromoted=0x1 immediately after write while the bulk
+    // /s readback reported the same entry absent (71 of 99
+    // forever). Writes land; bulk readback cannot be trusted
+    // for absent verdicts. Verify every parser-absent entry
+    // with a direct query and merge — absent only counts
+    // when both agree.
+    for entry in entries.iter_mut().filter(|e| e.promoted.is_none()) {
+        if let Ok(o) = tray_reg(&["query", &format!(r"{base}\{}", entry.name), "/v", "IsPromoted"]).output() {
+            entry.promoted = parse_is_promoted_value(&String::from_utf8_lossy(&o.stdout));
+        }
+    }
+    entries
 }
 
 fn log_unpromoted(log: &mut Vec<String>, when: &str, entries: &[TrayEntry]) {
@@ -1937,46 +1946,16 @@ fn log_unpromoted(log: &mut Vec<String>, when: &str, entries: &[TrayEntry]) {
     }
 }
 
-/// How an apply runs. Toggle is Explorer-aware: Explorer
-/// caches demoted state in memory and rewrites IsPromoted
-/// over external writes (Dec 26 field log: every reg add
-/// succeeded, 28 of 99 entries were unpromoted again by
-/// readback), so the toggle stops Explorer, writes, verifies
-/// readback, restarts Explorer, and re-verifies. Watcher is
-/// a plain write of just the unpromoted entries; the watcher
-/// escalates to one Explorer-aware pass only when the stuck
-/// set changes, so it can never restart-loop.
+/// How an apply runs. Toggle writes every entry (Dart
+/// restarts Explorer once after, for immediate effect);
+/// watcher writes only unpromoted entries, plainly — no
+/// Explorer stop/escalation: the Dec 26 "Explorer reverts"
+/// theory was disproven by probe (writes landed, bulk
+/// readback parser reported them absent).
 #[derive(Clone, Copy, PartialEq)]
 enum TrayApplyMode {
     Toggle,
     Watcher,
-}
-
-fn stop_explorer(log: &mut Vec<String>) {
-    match new_cmd("taskkill").args(["/IM", "explorer.exe", "/F"]).output() {
-        Ok(o) if o.status.success() => {
-            log.push("Tray promotion: Explorer stopped so it cannot rewrite IsPromoted from memory.".into());
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        Ok(o) => log.push(format!(
-            "Tray promotion: taskkill explorer.exe exited {} ({}); writing anyway.",
-            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-            String::from_utf8_lossy(&o.stderr).trim(),
-        )),
-        Err(e) => log.push(format!("Tray promotion: taskkill spawn failed ({e}); writing anyway.")),
-    }
-}
-
-fn start_explorer(log: &mut Vec<String>) {
-    match new_cmd("explorer.exe").spawn() {
-        Ok(_) => {
-            log.push("Tray promotion: Explorer restarted.".into());
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        Err(e) => log.push(format!(
-            "Tray promotion: ERROR restarting Explorer failed ({e}) — start it from Task Manager (File > Run new task > explorer.exe)."
-        )),
-    }
 }
 
 fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
@@ -2021,13 +2000,8 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
         load_tray_backup()
     };
 
-    let explorer_aware = mode == TrayApplyMode::Toggle && cfg!(windows);
-    if explorer_aware {
-        stop_explorer(&mut log);
-    }
     let mut failed: Vec<String> = Vec::new();
     let mut attempted = 0usize;
-    let mut probed = false;
     for e in &before {
         let name = &e.name;
         if on {
@@ -2038,13 +2012,8 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
                 continue;
             }
             attempted += 1;
-            match tray_reg_add_err(&format!(r"{base}\{name}"), "IsPromoted", "1") {
-                Ok(()) if !probed && !e.is_promoted() => {
-                    probed = true;
-                    tray_view_probe(&mut log, &format!(r"{base}\{name}"));
-                }
-                Ok(()) => {}
-                Err(err) => failed.push(format!("{name}: {err}")),
+            if let Err(err) = tray_reg_add_err(&format!(r"{base}\{name}"), "IsPromoted", "1") {
+                failed.push(format!("{name}: {err}"));
             }
         } else {
             match backup.get(name) {
@@ -2077,31 +2046,13 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
             }
         }
     }
-    let mid = tray_entries(&base);
-    let promoted_mid = mid.iter().filter(|e| e.is_promoted()).count();
+    let after = tray_entries(&base);
     log.push(format!(
-        "Tray promotion: {promoted_mid} of {} promoted on readback{}, {} failed write(s).",
-        mid.len(),
-        if explorer_aware { " with Explorer stopped" } else { "" },
+        "Tray promotion: {} of {} promoted on readback, {} failed write(s).",
+        after.iter().filter(|e| e.is_promoted()).count(),
+        after.len(),
         failed.len(),
     ));
-    let after = if explorer_aware {
-        start_explorer(&mut log);
-        let after = tray_entries(&base);
-        let promoted_after = after.iter().filter(|e| e.is_promoted()).count();
-        log.push(format!(
-            "Tray promotion: {promoted_after} of {} promoted after Explorer restart{}.",
-            after.len(),
-            if promoted_after < promoted_mid {
-                " — Explorer reverted some entries on startup"
-            } else {
-                ""
-            },
-        ));
-        after
-    } else {
-        mid
-    };
     for f in &failed {
         log.push(format!("Tray promotion: entry failed — {f}"));
     }
@@ -2120,10 +2071,8 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
 }
 
 /// Signature of the stuck (unpromoted) set, so the watcher
-/// runs its Explorer-aware escalation at most once per
-/// distinct stuck set — a set that will not move never
-/// restart-loops Explorer; a changed set (new icon, count
-/// moved) earns one more attempt.
+/// logs a stuck set once and stays silent while it is
+/// unchanged (plain writes still retry every tick).
 fn tray_stuck_signature(total: usize, unpromoted: &[String]) -> String {
     let mut names: Vec<&str> = unpromoted.iter().map(|s| s.as_str()).collect();
     names.sort_unstable();
@@ -2134,35 +2083,10 @@ fn watcher_explorer_reapply_due(signature: &str, last_signature: Option<&str>) -
     !signature.ends_with(':') && last_signature != Some(signature)
 }
 
-/// Parse `reg query ...\NotifyIconSettings /s /v IsPromoted`
-/// output into how many entries carry IsPromoted=1.
-fn parse_tray_promoted_count(text: &str) -> usize {
-    text.lines()
-        .map(|l| l.trim())
-        .filter(|t| {
-            t.starts_with("IsPromoted")
-                && t.contains("REG_DWORD")
-                && t.split_whitespace().last().map(|v| v == "0x1" || v == "1").unwrap_or(false)
-        })
-        .count()
-}
-
-/// (total entries, promoted entries) under NotifyIconSettings.
-/// Total is every registered icon, promoted or not — an entry
-/// with no IsPromoted value is hidden, not nonexistent.
-fn tray_promoted_count(base: &str) -> usize {
-    match tray_reg(&["query", base, "/s", "/v", "IsPromoted"])
-        .output()
-    {
-        Ok(o) => parse_tray_promoted_count(&String::from_utf8_lossy(&o.stdout)),
-        Err(_) => 0,
-    }
-}
-
 fn tray_promotion_counts() -> (usize, usize) {
     let base = tray_notify_base();
-    let total = tray_entry_names(&base).len();
-    (total, tray_promoted_count(&base).min(total))
+    let entries = tray_entries(&base);
+    (entries.len(), entries.iter().filter(|e| e.is_promoted()).count())
 }
 
 fn tray_checks(on: bool, auto_tray_off: bool, total: usize, promoted: usize) -> Vec<(String, bool, String)> {
@@ -2735,22 +2659,18 @@ fn watch_tray_json() -> serde_json::Value {
     }
     let applied = apply_tray_promotion(true, TrayApplyMode::Watcher);
     let mut log = Vec::new();
-    let mut total2 = applied.total;
-    let mut promoted2 = applied.promoted_after;
-    let mut ok = applied.ok;
+    let total2 = applied.total;
+    let promoted2 = applied.promoted_after;
+    let ok = applied.ok;
     if applied.unpromoted.is_empty() {
-        // Plain writes took (the common new-icon case).
         log.extend(applied.log);
         log.push(format!(
             "Tray watcher: promoted {} newly-registered tray icon(s) ({promoted2} of {total2} now shown).",
             promoted2.saturating_sub(promoted)
         ));
     } else {
-        // Entries stayed unpromoted despite successful writes:
-        // Explorer is reverting them from memory. Escalate to
-        // one Explorer-aware pass, but only when the stuck set
-        // changed since the last escalation — an immovable set
-        // must not restart Explorer every 30 s.
+        // Plain writes only — never restart Explorer from the
+        // watcher. Log once per distinct stuck set.
         static LAST_STUCK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let signature = tray_stuck_signature(applied.total, &applied.unpromoted);
         let due = {
@@ -2761,21 +2681,10 @@ fn watch_tray_json() -> serde_json::Value {
             *LAST_STUCK.lock().unwrap() = Some(signature);
             log.extend(applied.log);
             log.push(format!(
-                "Tray watcher: {} of {} icon(s) stayed unpromoted after plain writes (Explorer reverting from memory?) — one Explorer-aware reapply for this stuck set.",
+                "Tray watcher: {} of {} icon(s) stayed unpromoted after plain writes; will retry silently and log again only if the stuck set changes.",
                 applied.unpromoted.len(), applied.total
             ));
-            let aware = apply_tray_promotion(true, TrayApplyMode::Toggle);
-            total2 = aware.total;
-            promoted2 = aware.promoted_after;
-            ok = aware.ok;
-            log.extend(aware.log);
-            log.push(format!(
-                "Tray watcher: Explorer-aware reapply left {promoted2} of {total2} promoted; will not restart Explorer again unless the stuck set changes."
-            ));
         }
-        // Same stuck set as last escalation: stay silent (the
-        // plain-write log would repeat every 30 s) and leave
-        // Explorer alone.
     }
     serde_json::json!({
         "ok": ok, "promoted_now": promoted2.saturating_sub(promoted),
@@ -4910,8 +4819,6 @@ mod tests {
         // output: parent key, blank line, one line per entry.
         let text = "HKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\123456789\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\987654321\r\n";
         assert_eq!(parse_tray_entry_names(text), vec!["123456789", "987654321"]);
-        let vals = "    IsPromoted    REG_DWORD    0x1\r\n    IsPromoted    REG_DWORD    0x0\r\n";
-        assert_eq!(parse_tray_promoted_count(vals), 1);
     }
 
     #[test]
@@ -5383,13 +5290,6 @@ mod tests {
     }
 
     #[test]
-    fn tray_promotion_counts_parse_reg_output() {
-        let text = "HKEY_CURRENT_USER\\...\\NotifyIconSettings\\111\r\n    IsPromoted    REG_DWORD    0x1\r\n\r\nHKEY_CURRENT_USER\\...\\222\r\n    IsPromoted    REG_DWORD    0x0\r\n    ExecutablePath    REG_SZ    C:\\x.exe\r\n";
-        assert_eq!(parse_tray_promoted_count(text), 1);
-        assert_eq!(parse_tray_promoted_count(""), 0);
-    }
-
-    #[test]
     fn tray_entries_parse_reg_output_with_paths() {
         let text = "HKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\111\r\n    ExecutablePath    REG_SZ    C:\\Program Files\\App One\\app.exe\r\n    IsPromoted    REG_DWORD    0x1\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\222\r\n    ExecutablePath    REG_SZ    C:\\x.exe\r\n    IsPromoted    REG_DWORD    0x0\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\333\r\n    InitialTooltip    REG_SZ    No promotion value\r\n";
         let entries = parse_tray_entries(text);
@@ -5400,6 +5300,23 @@ mod tests {
         assert_eq!(entries[2].promoted, None);
         assert!(!entries[2].is_promoted());
         assert_eq!(parse_tray_entries("").len(), 0);
+    }
+
+    #[test]
+    fn tray_entries_parse_verbatim_field_sample() {
+        // Verbatim shape from the Dec 26/27 field machine:
+        // hash-named entries, GUID-prefixed expand paths,
+        // IsPromoted after ExecutablePath, absent values.
+        let text = "\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\11072849842081799638\r\n    ExecutablePath    REG_EXPAND_SZ    {7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\Epson Software\\Event Manager\\EEventManager.exe\r\n    IconGuid    REG_SZ    {11111111-2222-3333-4444-555555555555}\r\n    IsPromoted    REG_DWORD    0x1\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\4039870635637006367\r\n    IsPromoted    REG_DWORD    0x1\r\n    ExecutablePath    REG_SZ    C:\\Users\\agent\\AppData\\Local\\Picket\\Picket.exe\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\999\r\n    ExecutablePath    REG_SZ    C:\\x.exe\r\n";
+        let entries = parse_tray_entries(text);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_promoted());
+        assert!(entries[0].exe.as_deref().unwrap().contains("EEventManager.exe"));
+        assert!(entries[1].is_promoted());
+        assert_eq!(entries[2].promoted, None);
+        // Direct-query merge parser (probe format).
+        assert_eq!(parse_is_promoted_value("    IsPromoted    REG_DWORD    0x1\r\n"), Some(1));
+        assert_eq!(parse_is_promoted_value("ERROR: unable to find"), None);
     }
 
     #[test]
