@@ -2425,7 +2425,7 @@ class _ClosetHomeState extends State<ClosetHome> {
         _trayAll,
         'Every tray icon stays visible, none hidden in the overflow menu. Restarts Explorer.',
         'Stops Windows hiding system-tray icons in the overflow menu behind the up-arrow, so every notification-area icon stays visible on the taskbar. Applying this restarts Explorer — the taskbar will briefly disappear and come back.',
-        'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; while Utility Closet is resident (tray icon present) the watcher re-promotes new icons every 30 seconds. Turning it off restores each icon's previous setting.',
+        'Caveat: this also promotes every current per-app tray icon (IsPromoted) and reapplies after restarting Explorer. An app that appears later can register a fresh hidden icon; while Utility Closet is resident (tray icon present) the watcher re-promotes new icons every 30 seconds. Turning it off restores each icon previous setting.',
         _toggleTray,
       ),
       _toggleRow(
