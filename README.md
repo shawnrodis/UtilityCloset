@@ -44,6 +44,19 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-26: tray promotion now writes with Explorer
+stopped. Every IsPromoted write was succeeding, yet entries
+were unpromoted again by readback (71 of 99, 0 failed
+writes) — Explorer holds demoted state in memory and
+rewrites it over external changes. The toggle stops
+Explorer, writes every entry, verifies readback, restarts
+Explorer, and re-verifies, naming any entry still
+unpromoted (with its ExecutablePath) in the Log. Partial
+promotion is a success with an honest report; Audit keeps
+the strict all-promoted verdict. The watcher escalates to
+one Explorer-aware pass only when the stuck set changes, so
+an immovable set never restart-loops Explorer.
+
 Patched 2026-12-26: tray-icon promotion was reading the wrong
 registry key — Windows 11 keeps per-icon entries under
 HKCU\Control Panel\NotifyIconSettings, not Explorer, so
