@@ -74,6 +74,54 @@ fn new_cmd(program: &str) -> Command {
     c
 }
 
+/// On-disk log readable without the app (%APPDATA%\UtilityCloset\
+/// utilitycloset.log) — Dec 27 crash-on-open left Shawn with no
+/// way to pull logs from inside a crashing app.
+fn disk_log(msg: &str) {
+    let Ok(appdata) = std::env::var("APPDATA") else { return };
+    let dir = PathBuf::from(appdata).join("UtilityCloset");
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
+        .open(dir.join("utilitycloset.log")) {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let loc = info.location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            disk_log(&format!("PANIC {loc}: {info}"));
+        }));
+    });
+}
+
+/// FFI panic containment: a Rust panic must never unwind across
+/// the C ABI into Dart (that aborts the whole app — Dec 27
+/// crash on opening). Every startup/watcher/audit export runs
+/// through here; failure returns honest JSON instead.
+fn ffi_guard(name: &str, f: impl FnOnce() -> serde_json::Value) -> *mut c_char {
+    install_panic_hook();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => json_ptr(v),
+        Err(_) => {
+            disk_log(&format!("ffi_guard: {name} panicked, contained"));
+            json_ptr(serde_json::json!({
+                "ok": false,
+                "error": format!("{name} failed internally (contained); see %APPDATA%\\UtilityCloset\\utilitycloset.log"),
+                "log": [format!("ERROR: {name} failed internally and was contained; the app stays open. Detail in %APPDATA%\\UtilityCloset\\utilitycloset.log")],
+            }))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON helpers (verbatim semantics from egui)
 // ---------------------------------------------------------------------------
@@ -1925,9 +1973,24 @@ fn tray_entries(base: &str) -> Vec<TrayEntry> {
     // for absent verdicts. Verify every parser-absent entry
     // with a direct query and merge — absent only counts
     // when both agree.
+    // Bounded + fail-soft (Dec 27 crash hardening): at most 64
+    // direct queries, each with a 2 s timeout on its own thread;
+    // a hung/failing reg.exe leaves the entry absent, never
+    // blocks or crashes the caller.
+    let mut direct = 0usize;
     for entry in entries.iter_mut().filter(|e| e.promoted.is_none()) {
-        if let Ok(o) = tray_reg(&["query", &format!(r"{base}\{}", entry.name), "/v", "IsPromoted"]).output() {
-            entry.promoted = parse_is_promoted_value(&String::from_utf8_lossy(&o.stdout));
+        if direct >= 64 { break; }
+        direct += 1;
+        let key = format!(r"{base}\{}", entry.name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = tray_reg(&["query", &key, "/v", "IsPromoted"]).output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let _ = tx.send(out);
+        });
+        if let Ok(text) = rx.recv_timeout(Duration::from_secs(2)) {
+            entry.promoted = parse_is_promoted_value(&text);
         }
     }
     entries
@@ -2628,6 +2691,12 @@ fn watcher_log_due(now_ms: i64, last_ms: i64) -> bool {
 
 /// Watcher tick: re-promote any tray icon registered since last tick.
 fn watch_tray_json() -> serde_json::Value {
+    // Lazy: never do tray readback in the first 90 s after
+    // launch, so startup/opening can never be taken down by it.
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if START.get_or_init(std::time::Instant::now).elapsed() < Duration::from_secs(90) {
+        return serde_json::json!({"ok": true, "promoted_now": 0, "log": []});
+    }
     if !is_show_all_tray_icons() {
         return serde_json::json!({"ok": true, "promoted_now": 0, "log": []});
     }
@@ -2674,11 +2743,11 @@ fn watch_tray_json() -> serde_json::Value {
         static LAST_STUCK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let signature = tray_stuck_signature(applied.total, &applied.unpromoted);
         let due = {
-            let last = LAST_STUCK.lock().unwrap();
+            let last = LAST_STUCK.lock().unwrap_or_else(|e| e.into_inner());
             watcher_explorer_reapply_due(&signature, last.as_deref())
         };
         if due {
-            *LAST_STUCK.lock().unwrap() = Some(signature);
+            *LAST_STUCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(signature);
             log.extend(applied.log);
             log.push(format!(
                 "Tray watcher: {} of {} icon(s) stayed unpromoted after plain writes; will retry silently and log again only if the stuck set changes.",
@@ -4075,7 +4144,7 @@ pub extern "C" fn uc_version() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn uc_get_states(_input: *const c_char) -> *mut c_char {
-    json_ptr(get_states_value())
+    ffi_guard("uc_get_states", get_states_value)
 }
 
 #[no_mangle]
@@ -4448,8 +4517,10 @@ pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
     let v: serde_json::Value = serde_json::from_str(&cstr_to_string(input)).unwrap_or_default();
     let close = v.get("close_to_tray").and_then(|x| x.as_bool()).unwrap_or(false);
     let hide = v.get("hide").and_then(|x| x.as_bool()).unwrap_or(false);
+    ffi_guard("uc_tray_start", || {
     let ok = tray_win::start(close, hide);
-    json_ptr(serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit). Close intercept installed on the main window."} else {"Tray icon started but the close intercept could not be installed on the main window — X may quit instead of hiding."}]}))
+    serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit). Close intercept installed on the main window."} else {"Tray icon started but the close intercept could not be installed on the main window — X may quit instead of hiding."}]})
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_single_instance(input: *const c_char) -> *mut c_char {
@@ -4474,7 +4545,7 @@ pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
 }
 #[no_mangle]
 pub extern "C" fn uc_watch_tray(_input: *const c_char) -> *mut c_char {
-    json_ptr(watch_tray_json())
+    ffi_guard("uc_watch_tray", watch_tray_json)
 }
 #[no_mangle]
 pub extern "C" fn uc_uninstall_copilot_app(_input: *const c_char) -> *mut c_char {
@@ -4521,7 +4592,7 @@ pub extern "C" fn uc_reset_defaults(_input: *const c_char) -> *mut c_char {
 pub extern "C" fn uc_audit_annoyances(input: *const c_char) -> *mut c_char {
     let fallback = serde_json::from_str::<serde_json::Value>(&cstr_to_string(input))
         .unwrap_or_else(|_| serde_json::json!({}));
-    json_ptr(audit_annoyances_json(&fallback))
+    ffi_guard("uc_audit_annoyances", || audit_annoyances_json(&fallback))
 }
 
 #[no_mangle]
@@ -5280,6 +5351,19 @@ mod tests {
         assert!(tray_apply_ok(false, 14, 3, 0, 0));
         assert!(tray_apply_ok(false, 14, 3, 1, 5));
         assert!(!tray_apply_ok(false, 14, 3, 5, 5));
+    }
+
+    #[test]
+    #[test]
+    fn ffi_guard_contains_panic() {
+        let ptr = ffi_guard("test_panic", || panic!("boom"));
+        assert!(!ptr.is_null());
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        uc_free_string(ptr);
+        assert!(text.contains("contained"), "{text}");
+        // Watcher is lazy at process start: no tray readback.
+        let v = watch_tray_json();
+        assert_eq!(v["ok"], true);
     }
 
     #[test]

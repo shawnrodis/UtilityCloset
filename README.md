@@ -307,3 +307,6 @@ to say thanks: [Venmo @Shawn-Rodis](https://venmo.com/u/Shawn-Rodis) or
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE). Copyright (c) 2026 Shawn Rodis.
+
+**Patched 2026-12-27:** crash hardening after a crash-on-open report — Rust panics are contained at the FFI boundary instead of aborting the app, tray readback direct queries are capped and timed out fail-soft, the watcher does no tray readback in the first 90 seconds after launch, and panics/contained failures log to %APPDATA%\UtilityCloset\utilitycloset.log, readable without opening the app.
+
