@@ -2768,7 +2768,8 @@ class _ClosetHomeState extends State<ClosetHome>
       SizedBox(
         height: (MediaQuery.of(context).size.height /
                     _currentScale(context) -
-                145)
+                // Buttons row + Send log note above the log.
+                190)
             .clamp(200.0, 4000.0),
         child: SingleChildScrollView(
           controller: _logScroll,
