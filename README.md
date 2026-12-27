@@ -53,7 +53,8 @@ before/after, tool exit codes, and update trigger/timing.
 Uncaught errors and Rust panics (contained at every FFI export)
 write a timestamped UtilityCloset-crash-<timestamp>.log —
 version, error, stack/backtrace, recent log tail, never
-overwritten — into your real Downloads folder. Same v1.2.6,
+overwritten — into your real Downloads folder. Log redaction
+also no longer recompiles its patterns per line. Same v1.2.6,
 rebuilt in place; the in-app update check offers it as a
 patched build.
 
