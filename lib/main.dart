@@ -1561,6 +1561,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           // so reapply and verify after it comes back.
           _setProgress('Tray icons: reapplying and verifying…', 0.9);
           r = await RustBridge.applyTray(on);
+          _logLines(r['log']);
           final checks = (r['checks'] as List? ?? const [])
               .map((c) => Map<String, dynamic>.from(c as Map))
               .toList();

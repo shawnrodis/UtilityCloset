@@ -148,12 +148,22 @@ fn run_logged(program: &str, args: &[&str]) -> (bool, Vec<String>) {
 }
 
 fn reg_add(key: &str, name: &str, typ: &str, value: &str) -> bool {
-    matches!(
-        new_cmd("reg")
-            .args(["add", key, "/v", name, "/t", typ, "/d", value, "/f"])
-            .status(),
-        Ok(s) if s.success()
-    )
+    reg_add_err(key, name, typ, value).is_ok()
+}
+
+fn reg_add_err(key: &str, name: &str, typ: &str, value: &str) -> Result<(), String> {
+    match new_cmd("reg")
+        .args(["add", key, "/v", name, "/t", typ, "/d", value, "/f"])
+        .output()
+    {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "reg add exited {}: {}",
+            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("reg add spawn failed: {e}")),
+    }
 }
 
 fn reg_add_default(key: &str, value: &str) -> bool {
@@ -1678,8 +1688,12 @@ fn apply_welcome_experience(on: bool) -> bool {
 /// sat full). Resolve the hive that actually holds entries:
 /// HKCU first, else the HKU\<SID> with the most entries.
 fn tray_notify_base() -> String {
-    const SUFFIX: &str =
-        r"\Software\Microsoft\Windows\CurrentVersion\Explorer\NotifyIconSettings";
+    // Windows 11 stores per-icon entries under Control Panel,
+    // NOT Explorer — the Explorer path does not exist, which is
+    // why enumeration returned zero in every hive (field log
+    // Dec 26: watcher "no entries found" every 30 s, audit
+    // zero entries, toggle verify failed).
+    const SUFFIX: &str = r"\Control Panel\NotifyIconSettings";
     let hkcu = format!("HKCU{SUFFIX}");
     if !tray_entry_names(&hkcu).is_empty() {
         return hkcu;
@@ -1751,13 +1765,43 @@ fn load_tray_backup() -> std::collections::BTreeMap<String, Option<u32>> {
         .unwrap_or_default()
 }
 
-fn apply_tray_promotion(on: bool) -> bool {
+/// Outcome of a promotion apply: success is partial-tolerant —
+/// every writable entry promoted counts, unwritable entries are
+/// named in the log instead of failing the whole toggle.
+struct TrayApply {
+    ok: bool,
+    log: Vec<String>,
+}
+
+/// Pure verify decision. On: fail only when nothing was found
+/// or nothing promoted, or entries remain unpromoted that we
+/// did not fail to write (i.e. verify contradicts apply).
+/// Off: fail only when restores were attempted and all failed.
+fn tray_apply_ok(on: bool, total: usize, promoted_after: usize, failed: usize, attempted: usize) -> bool {
+    if on {
+        total > 0 && promoted_after > 0 && total - promoted_after <= failed
+    } else {
+        attempted == 0 || failed < attempted
+    }
+}
+
+fn apply_tray_promotion(on: bool) -> TrayApply {
     let base = tray_notify_base();
     let names = tray_entry_names(&base);
+    let total = names.len();
+    let promoted_before = tray_promoted_count(&base).min(total);
+    let mut log = vec![format!(
+        "Tray promotion: hive {base}, {promoted_before} of {total} promoted before apply (on={on})."
+    )];
     if names.is_empty() {
-        return false;
+        log.push(format!(
+            "Tray promotion: no entries under {base} — nothing to {}",
+            if on { "promote" } else { "restore" }
+        ));
+        return TrayApply { ok: !on, log };
     }
-    let mut ok = true;
+    let mut failed: Vec<String> = Vec::new();
+    let mut attempted = 0usize;
     if on {
         // Record prior values once per entry (watcher-added
         // entries get recorded on the tick that promotes them).
@@ -1781,8 +1825,9 @@ fn apply_tray_promotion(on: bool) -> bool {
             }
         }
         for name in &names {
-            if !reg_add(&format!(r"{base}\{name}"), "IsPromoted", "REG_DWORD", "1") {
-                ok = false;
+            attempted += 1;
+            if let Err(e) = reg_add_err(&format!(r"{base}\{name}"), "IsPromoted", "REG_DWORD", "1") {
+                failed.push(format!("{name}: {e}"));
             }
         }
     } else {
@@ -1790,26 +1835,46 @@ fn apply_tray_promotion(on: bool) -> bool {
         for name in &names {
             match backup.get(name) {
                 Some(Some(v)) => {
-                    if !reg_add(
+                    attempted += 1;
+                    if let Err(e) = reg_add_err(
                         &format!(r"{base}\{name}"),
                         "IsPromoted",
                         "REG_DWORD",
                         &v.to_string(),
                     ) {
-                        ok = false;
+                        failed.push(format!("{name}: {e}"));
                     }
                 }
                 Some(None) => {
-                    let _ = new_cmd("reg")
+                    attempted += 1;
+                    match new_cmd("reg")
                         .args(["delete", &format!(r"{base}\{name}"), "/v", "IsPromoted", "/f"])
-                        .output();
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {}
+                        Ok(o) => failed.push(format!(
+                            "{name}: reg delete exited {}: {}",
+                            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        )),
+                        Err(e) => failed.push(format!("{name}: reg delete spawn failed: {e}")),
+                    }
                 }
                 // Never recorded (appeared while off): leave it.
                 None => {}
             }
         }
     }
-    ok
+    let promoted_after = tray_promoted_count(&base).min(total);
+    for f in &failed {
+        log.push(format!("Tray promotion: entry failed — {f}"));
+    }
+    log.push(format!(
+        "Tray promotion: {promoted_after} of {total} promoted after apply, {} failed write(s).",
+        failed.len()
+    ));
+    let ok = tray_apply_ok(on, total, promoted_after, failed.len(), attempted);
+    TrayApply { ok, log }
 }
 
 /// Parse `reg query ...\NotifyIconSettings /s /v IsPromoted`
@@ -1828,17 +1893,20 @@ fn parse_tray_promoted_count(text: &str) -> usize {
 /// (total entries, promoted entries) under NotifyIconSettings.
 /// Total is every registered icon, promoted or not — an entry
 /// with no IsPromoted value is hidden, not nonexistent.
-fn tray_promotion_counts() -> (usize, usize) {
-    let base = tray_notify_base();
-    let total = tray_entry_names(&base).len();
-    let promoted = match new_cmd("reg")
-        .args(["query", &base, "/s", "/v", "IsPromoted"])
+fn tray_promoted_count(base: &str) -> usize {
+    match new_cmd("reg")
+        .args(["query", base, "/s", "/v", "IsPromoted"])
         .output()
     {
         Ok(o) => parse_tray_promoted_count(&String::from_utf8_lossy(&o.stdout)),
         Err(_) => 0,
-    };
-    (total, promoted.min(total))
+    }
+}
+
+fn tray_promotion_counts() -> (usize, usize) {
+    let base = tray_notify_base();
+    let total = tray_entry_names(&base).len();
+    (total, tray_promoted_count(&base).min(total))
 }
 
 fn tray_checks(on: bool, auto_tray_off: bool, total: usize, promoted: usize) -> Vec<(String, bool, String)> {
@@ -1879,7 +1947,7 @@ fn verify_tray_json(on: bool) -> serde_json::Value {
     })
 }
 
-fn apply_show_all_tray_icons(on: bool) -> bool {
+fn apply_show_all_tray_icons(on: bool) -> (bool, Vec<String>) {
     let (auto_tray, no_notify) = if on { ("0", "1") } else { ("1", "0") };
     let values = [
         (
@@ -1894,15 +1962,16 @@ fn apply_show_all_tray_icons(on: bool) -> bool {
         ),
     ];
     let mut ok = true;
+    let mut log = Vec::new();
     for (key, name, value) in values {
-        if !reg_add(key, name, "REG_DWORD", value) {
+        if let Err(e) = reg_add_err(key, name, "REG_DWORD", value) {
             ok = false;
+            log.push(format!("Tray icons: legacy value {name} failed — {e}"));
         }
     }
-    if !apply_tray_promotion(on) {
-        ok = false;
-    }
-    ok
+    let promo = apply_tray_promotion(on);
+    log.extend(promo.log);
+    (ok && promo.ok, log)
 }
 
 fn apply_copilot_enabled(on: bool) -> bool {
@@ -2373,6 +2442,10 @@ fn apply_close_to_tray(on: bool) -> bool {
     }
     true
 }
+fn watcher_log_due(now_ms: i64, last_ms: i64) -> bool {
+    last_ms == 0 || now_ms - last_ms >= 10 * 60 * 1000
+}
+
 /// Watcher tick: re-promote any tray icon registered since last tick.
 fn watch_tray_json() -> serde_json::Value {
     if !is_show_all_tray_icons() {
@@ -2383,15 +2456,35 @@ fn watch_tray_json() -> serde_json::Value {
         return serde_json::json!({"ok": true, "promoted_now": 0, "total": total, "promoted": promoted, "log": []});
     }
     if total == 0 {
+        // Throttle: this ticked every 30 s in the Dec 26 field
+        // log. Once per 10 minutes is plenty for a stuck state.
+        static LAST_NO_ENTRIES_LOG_MS: std::sync::atomic::AtomicI64 =
+            std::sync::atomic::AtomicI64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let last = LAST_NO_ENTRIES_LOG_MS.load(std::sync::atomic::Ordering::SeqCst);
+        let log = if watcher_log_due(now, last) {
+            LAST_NO_ENTRIES_LOG_MS.store(now, std::sync::atomic::Ordering::SeqCst);
+            vec![format!(
+                "Tray watcher: no NotifyIconSettings entries found under {} — cannot enforce show-all (repeats at most every 10 min).",
+                tray_notify_base()
+            )]
+        } else {
+            Vec::new()
+        };
         return serde_json::json!({"ok": false, "promoted_now": 0, "total": 0, "promoted": 0,
-            "log": ["Tray watcher: no NotifyIconSettings entries found (wrong user hive?) — cannot enforce show-all.".to_string()]});
+            "log": log});
     }
-    let ok = apply_tray_promotion(true);
+    let applied = apply_tray_promotion(true);
     let (total2, promoted2) = tray_promotion_counts();
+    let mut log = applied.log;
+    log.push(format!("Tray watcher: promoted {} newly-registered tray icon(s) ({promoted2} of {total2} now shown).", promoted2.saturating_sub(promoted)));
     serde_json::json!({
-        "ok": ok, "promoted_now": promoted2.saturating_sub(promoted),
+        "ok": applied.ok, "promoted_now": promoted2.saturating_sub(promoted),
         "total": total2, "promoted": promoted2,
-        "log": [format!("Tray watcher: promoted {} newly-registered tray icon(s) ({promoted2} of {total2} now shown).", promoted2.saturating_sub(promoted))],
+        "log": log,
     })
 }
 
@@ -2938,7 +3031,7 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
     } else {
         log.push("Failed to reset the welcome experience — that toggle was left unchanged.".to_string());
     }
-    if apply_show_all_tray_icons(false) {
+    if apply_show_all_tray_icons(false).0 {
         log.push("Show all tray icons reset to OFF (Windows default: inactive icons hide again).".to_string());
     } else {
         log.push("Failed to reset the tray-icons setting — that toggle was left unchanged.".to_string());
@@ -3620,10 +3713,10 @@ fn build_update_bat(
          if \"%NEWMARK%\"==\"\" goto rollback\r\n\
          if \"%NEWMARK%\"==\"%OLDMARK%\" goto rollback\r\n\
          if not \"%NEWVER%\"==\"{version}\" goto rollback\r\n\
-         >\"%RESULT%\" echo installed v{version} (marker %NEWMARK%); awaiting first-launch proof\r\n\
+         >\"%RESULT%\" echo installed v{version} (marker %NEWMARK% instdir=%INSTDIR%); awaiting first-launch proof\r\n\
          goto relaunch\r\n\
          :rollback\r\n\
-         >\"%RESULT%\" echo install not proven (rc=%RC% marker=%NEWMARK%); rolling back, fingerprint not recorded\r\n\
+         >\"%RESULT%\" echo install not proven (rc=%RC% marker=%NEWMARK% instdir=%INSTDIR%); rolling back, fingerprint not recorded\r\n\
          if exist \"%BACKUP%\\utility_closet_flutter.exe\" robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR /NFL /NDL /NJH /NJS /NP >nul\r\n\
          :relaunch\r\n\
          if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
@@ -4072,24 +4165,28 @@ pub extern "C" fn uc_apply_welcome_experience(input: *const c_char) -> *mut c_ch
 #[no_mangle]
 pub extern "C" fn uc_apply_show_all_tray_icons(input: *const c_char) -> *mut c_char {
     let on = parse_bool_input(&cstr_to_string(input));
-    let applied = apply_show_all_tray_icons(on);
+    let (applied, mut log) = apply_show_all_tray_icons(on);
     if applied {
         record_intended(&[("show_all_tray_icons", on)]);
     }
     let verify = verify_tray_json(on);
-    let ok = applied && verify["ok"].as_bool().unwrap_or(false);
+    // Partial promotion (some entries unwritable) is success
+    // with an honest report, not all-or-nothing failure; the
+    // strict per-check verdicts still ride along for Audit.
+    let ok = applied;
+    log.push(if ok {
+        if on {
+            "Show all tray icons ON: EnableAutoTray=0 and per-app icons promoted (see counts above).".to_string()
+        } else {
+            "Show all tray icons OFF: auto-hide restored and per-app promotion cleared.".to_string()
+        }
+    } else {
+        "Tray-icons change did not fully verify — see the checks.".to_string()
+    });
     json_ptr(serde_json::json!({
         "ok": ok,
         "checks": verify["checks"],
-        "log": [if ok {
-            if on {
-                "Show all tray icons ON: EnableAutoTray=0 and every per-app icon promoted."
-            } else {
-                "Show all tray icons OFF: auto-hide restored and per-app promotion cleared."
-            }
-        } else {
-            "Tray-icons change did not fully verify — see the checks."
-        }],
+        "log": log,
     }))
 }
 
@@ -4493,7 +4590,9 @@ mod tests {
 
     #[test]
     fn tray_entry_names_counts_every_registered_icon() {
-        let text = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings\r\n\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings\\123456789\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\NotifyIconSettings\\987654321\r\n";
+        // Realistic `reg query "HKCU\Control Panel\NotifyIconSettings"`
+        // output: parent key, blank line, one line per entry.
+        let text = "HKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\r\n\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\123456789\r\nHKEY_CURRENT_USER\\Control Panel\\NotifyIconSettings\\987654321\r\n";
         assert_eq!(parse_tray_entry_names(text), vec!["123456789", "987654321"]);
         let vals = "    IsPromoted    REG_DWORD    0x1\r\n    IsPromoted    REG_DWORD    0x0\r\n";
         assert_eq!(parse_tray_promoted_count(vals), 1);
@@ -4939,6 +5038,30 @@ mod tests {
         assert!(st.pending_proven);
         assert_eq!(st.failed_count, 0);
         assert_eq!(changelog_value(&st, "1.2.6")["version"], "1.2.6");
+    }
+
+    #[test]
+    fn tray_apply_ok_partial_and_hard_failures() {
+        // All promoted.
+        assert!(tray_apply_ok(true, 14, 14, 0, 14));
+        // Two unwritable entries: partial success, honest report.
+        assert!(tray_apply_ok(true, 14, 12, 2, 14));
+        // Nothing found / nothing promoted: hard failure.
+        assert!(!tray_apply_ok(true, 0, 0, 0, 0));
+        assert!(!tray_apply_ok(true, 14, 0, 14, 14));
+        // Unpromoted beyond failed writes: verify contradicts apply.
+        assert!(!tray_apply_ok(true, 14, 10, 2, 14));
+        // Off: nothing recorded to restore is fine; all-failed is not.
+        assert!(tray_apply_ok(false, 14, 3, 0, 0));
+        assert!(tray_apply_ok(false, 14, 3, 1, 5));
+        assert!(!tray_apply_ok(false, 14, 3, 5, 5));
+    }
+
+    #[test]
+    fn watcher_no_entries_log_throttled() {
+        assert!(watcher_log_due(1_000_000, 0));
+        assert!(!watcher_log_due(1_000_000 + 30_000, 1_000_000));
+        assert!(watcher_log_due(1_000_000 + 600_000, 1_000_000));
     }
 
     #[test]

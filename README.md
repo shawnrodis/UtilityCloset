@@ -44,6 +44,18 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-26: tray-icon promotion was reading the wrong
+registry key — Windows 11 keeps per-icon entries under
+HKCU\Control Panel\NotifyIconSettings, not Explorer, so
+enumeration found zero entries in every hive and the toggle
+failed verification. Fixed the path; apply is now
+partial-tolerant (unwritable entries are named in the Log
+instead of failing the whole toggle), diagnostics name the
+hive and promoted counts before/after, and the watcher's
+no-entries warning repeats at most every 10 minutes instead
+of every 30 seconds. The update helper's result line now
+names the install directory it checked the marker in.
+
 Patched 2026-12-26: "Always show all taskbar tray icons" is
 enforced properly — every registered icon counts (one with no
 IsPromoted value is hidden, not nonexistent; the old audit
