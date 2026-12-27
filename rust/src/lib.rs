@@ -1691,6 +1691,66 @@ fn apply_welcome_experience(on: bool) -> bool {
 /// Dec 26 field log: audit "0 of 0" while the overflow chevron
 /// sat full). Resolve the hive that actually holds entries:
 /// HKCU first, else the HKU\<SID> with the most entries.
+
+/// Registry view for every tray operation. The app is a
+/// 32-bit build (Program Files (x86)), so a plain `reg`
+/// spawn is the 32-bit reg.exe and WOW64 can redirect its
+/// writes to a different view than the 64-bit Explorer
+/// reads — Dec 26 field log: Explorer stopped, every
+/// IsPromoted add succeeded, readback still 71 of 99 with
+/// the stuck entries' values absent. Force the 64-bit
+/// view (/reg:64, supported since Windows 7) for tray
+/// query, add, and delete alike so counts and writes
+/// always address the same keys Explorer uses.
+fn tray_reg_args(args: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    out.push("/reg:64".to_string());
+    out
+}
+
+fn tray_reg(args: &[&str]) -> Command {
+    let mut cmd = new_cmd("reg");
+    cmd.args(tray_reg_args(args));
+    cmd
+}
+
+fn tray_reg_add_err(key: &str, name: &str, value: &str) -> Result<(), String> {
+    match tray_reg(&["add", key, "/v", name, "/t", "REG_DWORD", "/d", value, "/f"]).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "reg add /reg:64 exited {}: {}",
+            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("reg add /reg:64 spawn failed: {e}")),
+    }
+}
+
+/// One-shot proof probe: after the first successful
+/// promotion write, query that entry in both registry
+/// views and log both answers. If WOW64 redirection was
+/// the culprit, the 64-bit view shows IsPromoted=0x1
+/// where the plain view did not; if both views still
+/// show it absent, the write is landing somewhere else
+/// entirely and the log says so.
+fn tray_view_probe(log: &mut Vec<String>, key: &str) {
+    for view in ["/reg:64", "/reg:32"] {
+        let answer = new_cmd("reg")
+            .args(["query", key, "/v", "IsPromoted", view])
+            .output()
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.lines()
+                    .map(|l| l.trim())
+                    .find(|l| l.starts_with("IsPromoted"))
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "IsPromoted absent".to_string())
+            })
+            .unwrap_or_else(|e| format!("query failed: {e}"));
+        log.push(format!("Tray promotion: view probe {view} on {key} -> {answer}"));
+    }
+}
+
 fn tray_notify_base() -> String {
     // Windows 11 stores per-icon entries under Control Panel,
     // NOT Explorer — the Explorer path does not exist, which is
@@ -1702,7 +1762,7 @@ fn tray_notify_base() -> String {
     if !tray_entry_names(&hkcu).is_empty() {
         return hkcu;
     }
-    if let Ok(out) = new_cmd("reg").args(["query", "HKU"]).output() {
+    if let Ok(out) = tray_reg(&["query", "HKU"]).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         let mut best: Option<(usize, String)> = None;
         for line in text.lines() {
@@ -1732,8 +1792,7 @@ fn tray_notify_base() -> String {
 /// hidden in the overflow.
 fn tray_entry_names(base: &str) -> Vec<String> {
     parse_tray_entry_names(
-        &new_cmd("reg")
-            .args(["query", base])
+        &tray_reg(&["query", base])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default(),
@@ -1858,8 +1917,7 @@ fn parse_tray_entries(text: &str) -> Vec<TrayEntry> {
 
 fn tray_entries(base: &str) -> Vec<TrayEntry> {
     parse_tray_entries(
-        &new_cmd("reg")
-            .args(["query", base, "/s"])
+        &tray_reg(&["query", base, "/s"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default(),
@@ -1868,13 +1926,13 @@ fn tray_entries(base: &str) -> Vec<TrayEntry> {
 
 fn log_unpromoted(log: &mut Vec<String>, when: &str, entries: &[TrayEntry]) {
     let unpromoted: Vec<&TrayEntry> = entries.iter().filter(|e| !e.is_promoted()).collect();
-    for e in unpromoted.iter().take(50) {
+    for e in unpromoted.iter().take(5) {
         log.push(format!("Tray promotion: unpromoted {when} — {}", e.describe()));
     }
-    if unpromoted.len() > 50 {
+    if unpromoted.len() > 5 {
         log.push(format!(
             "Tray promotion: …and {} more unpromoted {when}.",
-            unpromoted.len() - 50
+            unpromoted.len() - 5
         ));
     }
 }
@@ -1927,7 +1985,7 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
     let total = before.len();
     let promoted_before = before.iter().filter(|e| e.is_promoted()).count();
     let mut log = vec![format!(
-        "Tray promotion: hive {base}, {promoted_before} of {total} promoted before apply (on={on})."
+        "Tray promotion: hive {base} (64-bit registry view, /reg:64), {promoted_before} of {total} promoted before apply (on={on})."
     )];
     if before.is_empty() {
         log.push(format!(
@@ -1969,6 +2027,7 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
     }
     let mut failed: Vec<String> = Vec::new();
     let mut attempted = 0usize;
+    let mut probed = false;
     for e in &before {
         let name = &e.name;
         if on {
@@ -1979,17 +2038,21 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
                 continue;
             }
             attempted += 1;
-            if let Err(err) = reg_add_err(&format!(r"{base}\{name}"), "IsPromoted", "REG_DWORD", "1") {
-                failed.push(format!("{name}: {err}"));
+            match tray_reg_add_err(&format!(r"{base}\{name}"), "IsPromoted", "1") {
+                Ok(()) if !probed && !e.is_promoted() => {
+                    probed = true;
+                    tray_view_probe(&mut log, &format!(r"{base}\{name}"));
+                }
+                Ok(()) => {}
+                Err(err) => failed.push(format!("{name}: {err}")),
             }
         } else {
             match backup.get(name) {
                 Some(Some(v)) => {
                     attempted += 1;
-                    if let Err(err) = reg_add_err(
+                    if let Err(err) = tray_reg_add_err(
                         &format!(r"{base}\{name}"),
                         "IsPromoted",
-                        "REG_DWORD",
                         &v.to_string(),
                     ) {
                         failed.push(format!("{name}: {err}"));
@@ -1997,17 +2060,16 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
                 }
                 Some(None) => {
                     attempted += 1;
-                    match new_cmd("reg")
-                        .args(["delete", &format!(r"{base}\{name}"), "/v", "IsPromoted", "/f"])
+                    match tray_reg(&["delete", &format!(r"{base}\{name}"), "/v", "IsPromoted", "/f"])
                         .output()
                     {
                         Ok(o) if o.status.success() => {}
                         Ok(o) => failed.push(format!(
-                            "{name}: reg delete exited {}: {}",
+                            "{name}: reg delete /reg:64 exited {}: {}",
                             o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
                             String::from_utf8_lossy(&o.stderr).trim()
                         )),
-                        Err(err) => failed.push(format!("{name}: reg delete spawn failed: {err}")),
+                        Err(err) => failed.push(format!("{name}: reg delete /reg:64 spawn failed: {err}")),
                     }
                 }
                 // Never recorded (appeared while off): leave it.
@@ -2089,8 +2151,7 @@ fn parse_tray_promoted_count(text: &str) -> usize {
 /// Total is every registered icon, promoted or not — an entry
 /// with no IsPromoted value is hidden, not nonexistent.
 fn tray_promoted_count(base: &str) -> usize {
-    match new_cmd("reg")
-        .args(["query", base, "/s", "/v", "IsPromoted"])
+    match tray_reg(&["query", base, "/s", "/v", "IsPromoted"])
         .output()
     {
         Ok(o) => parse_tray_promoted_count(&String::from_utf8_lossy(&o.stdout)),
@@ -4809,6 +4870,26 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+
+    #[test]
+    fn tray_reg_args_force_64bit_view() {
+        assert_eq!(
+            tray_reg_args(&["query", r"HKCU\Control Panel\NotifyIconSettings", "/s"]),
+            vec!["query", r"HKCU\Control Panel\NotifyIconSettings", "/s", "/reg:64"]
+        );
+        assert_eq!(
+            tray_reg_args(&["add", "HKCU\\X", "/v", "IsPromoted", "/t", "REG_DWORD", "/d", "1", "/f"])
+                .last().map(|s| s.as_str()),
+            Some("/reg:64")
+        );
+        assert_eq!(
+            tray_reg_args(&["delete", "HKCU\\X", "/v", "IsPromoted", "/f"])
+                .last().map(|s| s.as_str()),
+            Some("/reg:64")
+        );
+    }
 
     #[test]
     fn tray_checks_match_requested_state() {

@@ -44,6 +44,15 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-26: tray promotion now forces the 64-bit
+registry view (/reg:64) for every NotifyIconSettings query,
+write, and delete. The app is a 32-bit build, so its plain
+reg.exe spawns could be WOW64-redirected away from the view
+Explorer reads — writes succeeded yet readback stayed at
+71 of 99 promoted with Explorer stopped. The Log names the
+view used, probes one written entry in both views as proof,
+and caps named unpromoted entries at five plus a count.
+
 Patched 2026-12-26: tray promotion now writes with Explorer
 stopped. Every IsPromoted write was succeeding, yet entries
 were unpromoted again by readback (71 of 99, 0 failed
