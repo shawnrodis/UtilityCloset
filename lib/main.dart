@@ -11,6 +11,14 @@
 // Printers, Backup & Restore, Repairs, Windows Annoyances, Log.
 // Sidebar (210px in egui): heading "Utility Closet", version,
 // nav list, "Check for updates" + status, "About".
+// Diagnostics: the Log page is mirrored (redacted, rotating,
+// always on) to %APPDATA%\UtilityCloset\
+// utilitycloset-diagnostics.log, so tray-resident and crash
+// failures can be diagnosed after the fact; Copy Log is on the
+// Log page. Uncaught Dart/Flutter errors and Rust panics write
+// a timestamped UtilityCloset-crash-<timestamp>.log (version,
+// error, stack/backtrace, recent log tail, never overwritten,
+// throttled) into the real Downloads folder (Known Folder).
 // Window: egui was 1040x780, min 800x500 — Flutter's window size
 // is runner-controlled (see workflow notes); the layout below is
 // built for that size, scrollable, sidebar fixed at 210px.
@@ -31,6 +39,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
+import 'diagnostics.dart';
 import 'rust_bridge.dart';
 
 const String appVersion = '1.2.6';
@@ -106,16 +115,93 @@ Duration backgroundPacingDelay({
   return waitMs > 0 ? Duration(milliseconds: waitMs) : Duration.zero;
 }
 
+// Persistent diagnostics log (lib/diagnostics.dart): mirrors
+// the Log page, redacted, rotating, always on.
+final DiagnosticsLog diag = DiagnosticsLog();
+final CrashThrottle _crashThrottle = CrashThrottle();
+
+File _diagnosticsFile() {
+  final appdata = Platform.environment['APPDATA'];
+  if (appdata != null && appdata.isNotEmpty) {
+    return File(p.join(
+        appdata, 'UtilityCloset', 'utilitycloset-diagnostics.log'));
+  }
+  return File(
+      p.join(Directory.systemTemp.path, 'utilitycloset-diagnostics.log'));
+}
+
+void _initDiagnostics() {
+  try {
+    diag.init(_diagnosticsFile(), loggingEnabled: true);
+    RustBridge.setCrashContext(resolveDownloadsDir().path, diag.path);
+  } catch (_) {}
+}
+
+void _reportCrash(String kind, Object error, StackTrace? stack) {
+  try {
+    final signature = '$kind:${error.runtimeType}:$error';
+    if (!_crashThrottle.allow(
+        signature.length > 200 ? signature.substring(0, 200) : signature,
+        DateTime.now())) {
+      return;
+    }
+    diag.flush();
+    final file = writeCrashReport(
+      dir: resolveDownloadsDir(),
+      appName: 'UtilityCloset',
+      version: appVersion,
+      kind: kind,
+      error: error,
+      stack: stack,
+      logTail: diag.tail(),
+    );
+    diag.log(file != null
+        ? 'crash report written to Downloads: '
+            '${p.basename(file.path)} ($kind: $error)'
+        : 'crash ($kind: $error); crash report could not be written');
+    diag.flush();
+  } catch (_) {}
+}
+
+void _installCrashHandlers() {
+  FlutterError.onError = (details) {
+    _reportCrash('flutter error', details.exception, details.stack);
+    FlutterError.presentError(details);
+  };
+  ui.PlatformDispatcher.instance.onError = (error, stack) {
+    _reportCrash('uncaught error', error, stack);
+    return true;
+  };
+}
+
 bool startMinimizedToTray = false;
 // True when this start is the first launch of a landed update
 // and first-launch proof is owed once startup completes.
 bool firstLaunchProofPending = false;
 void main(List<String> args) {
+  WidgetsFlutterBinding.ensureInitialized();
+  _installCrashHandlers();
+  _initDiagnostics();
+  runZonedGuarded(() => _mainInner(args), (error, stack) {
+    _reportCrash('uncaught zone error', error, stack);
+  });
+}
+
+void _mainInner(List<String> args) {
   startMinimizedToTray = args.contains('--tray');
+  diag.log('launch v$appVersion on ${Platform.operatingSystem} '
+      '${Platform.operatingSystemVersion}, '
+      'exe ${p.basename(Platform.resolvedExecutable)}, '
+      'locale ${Platform.localeName}, '
+      '${Platform.numberOfProcessors} cpu(s), '
+      '${startMinimizedToTray ? '--tray' : 'window'} launch');
+  diag.flush();
   // One instance only: a second launch focuses the running
   // window (a --tray launch exits quietly) instead of opening
   // another copy with its own tray icon.
   if (!RustBridge.claimSingleInstance(tray: startMinimizedToTray)) {
+    diag.log('second launch: existing instance focused, exiting');
+    diag.flush();
     exit(0);
   }
   // Reconcile any pending update before the UI starts, so a
@@ -130,10 +216,17 @@ void main(List<String> args) {
     final r = RustBridge.reconcileUpdateSync(appVersion,
         relaunchTray: startMinimizedToTray);
     if (r['action'] == 'rollback' && r['spawned'] == true) {
+      diag.log('update: landed build crashed before first-launch '
+          'proof; rollback helper spawned, exiting');
+      diag.flush();
       exit(0);
     }
+    if (r['action'] != null && r['action'] != 'none') {
+      diag.log('update reconcile: ${r['action']}');
+    }
     firstLaunchProofPending = r['action'] == 'awaiting_proof';
-  } catch (_) {
+  } catch (e) {
+    diag.log('update reconcile failed (continuing): $e');
     // Reconcile must never stop the app opening; the update
     // check reconciles again (once-per-process guard in Rust).
   }
@@ -301,7 +394,8 @@ class ClosetHome extends StatefulWidget {
   State<ClosetHome> createState() => _ClosetHomeState();
 }
 
-class _ClosetHomeState extends State<ClosetHome> {
+class _ClosetHomeState extends State<ClosetHome>
+    with WidgetsBindingObserver {
   Nav _nav = Nav.overview;
   List<DriveRowData> _drives = [];
   List<String> _printerRows = [''];
@@ -357,10 +451,58 @@ class _ClosetHomeState extends State<ClosetHome> {
   bool _capturing = false;
   String _shotStatus = '';
 
+  String _lastDisplayLog = '';
+  DateTime _lastDisplayLogAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void _logDisplay(String why) {
+    try {
+      final view = ui.PlatformDispatcher.instance.views.first;
+      final logical = view.physicalSize / view.devicePixelRatio;
+      final line = 'display ($why): '
+          '${logical.width.round()}x${logical.height.round()} logical, '
+          '${view.physicalSize.width.round()}x'
+          '${view.physicalSize.height.round()} physical, '
+          'dpr ${view.devicePixelRatio.toStringAsFixed(2)}, '
+          'ui scale ${uiScaleForSize(logical.width, logical.height).toStringAsFixed(2)}';
+      final now = DateTime.now();
+      if (line == _lastDisplayLog ||
+          now.difference(_lastDisplayLogAt) <
+              const Duration(seconds: 5)) {
+        return;
+      }
+      _lastDisplayLog = line;
+      _lastDisplayLogAt = now;
+      diag.log(line);
+    } catch (_) {}
+  }
+
+  @override
+  void didChangeMetrics() => _logDisplay('metrics changed');
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    diag.log('lifecycle: ${state.name}');
+    diag.flush();
+    if (state == AppLifecycleState.resumed) _logDisplay('resumed');
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startup();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    diag.log('window closing (dispose)');
+    diag.flush();
+    _trayPoll?.cancel();
+    _watchTimer?.cancel();
+    _updateTimer?.cancel();
+    _deferTimer?.cancel();
+    super.dispose();
   }
 
   String _ts() {
@@ -380,6 +522,9 @@ class _ClosetHomeState extends State<ClosetHome> {
         if (l.toString().isNotEmpty) l.toString()
     ];
     if (lines.isEmpty) return;
+    for (final l in lines) {
+      diag.log(l);
+    }
     final wasNearBottom = !_logScroll.hasClients ||
         _logScroll.position.maxScrollExtent - _logScroll.offset < 120;
     final ts = _ts();
@@ -403,6 +548,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Future<void> _startup() async {
+    final startupSw = Stopwatch()..start();
     try {
       // Independent startup reads run concurrently instead of
       // queueing behind each other: toggle states, printer list,
@@ -464,7 +610,13 @@ class _ClosetHomeState extends State<ClosetHome> {
           _drives = [DriveRowData(kind: 'drive', label: 'X', path: '')];
         });
       }
-      _logLine('Utility Closet started (running as Administrator).');
+      _logLine('Utility Closet started '
+          '(${states['elevated'] == true ? 'elevated/Administrator' : 'NOT elevated'}; '
+          '${_drives.length} drive/location row(s), '
+          '${_printers.length} printer(s) detected; '
+          'startup reads ${startupSw.elapsedMilliseconds} ms).');
+      _logDisplay('startup');
+      diag.flush();
       await Future.wait([_initTray(), _loadChangelog()]);
       // Startup completed on this build: if it just landed from
       // an update, that is its first-launch proof — record it,
@@ -487,9 +639,12 @@ class _ClosetHomeState extends State<ClosetHome> {
       // Check on opening, then periodically while open (tray
       // resident included) with jitter/backoff — see
       // _scheduleNextCheck. A found update installs itself.
-      _checkUpdates(silent: true);
-    } catch (e) {
-      _logLine('Startup failed: $e');
+      _checkUpdates(silent: true, trigger: 'opening');
+    } catch (e, st) {
+      _logLine('Startup failed after ${startupSw.elapsedMilliseconds} ms: $e');
+      // Only when diagnostics was initialised (real launch,
+      // not a widget test pumping the app without main()).
+      if (diag.path.isNotEmpty) _reportCrash('startup failure', e, st);
     }
     setState(() => _started = true);
   }
@@ -512,25 +667,38 @@ class _ClosetHomeState extends State<ClosetHome> {
       try {
         final r = RustBridge.trayPollSync();
         _logLines(r['log']);
-        if (r['window_visible'] is bool) {
+        if (r['window_visible'] is bool &&
+            r['window_visible'] != _windowVisible) {
           _windowVisible = r['window_visible'] as bool;
+          diag.log('window ${_windowVisible ? 'shown' : 'hidden (tray)'}');
         }
-        _foregroundFullscreen = r['foreground_fullscreen'] == true;
-        if (r['event'] == 'quit') exit(0);
+        final fullscreen = r['foreground_fullscreen'] == true;
+        if (fullscreen != _foregroundFullscreen) {
+          _foregroundFullscreen = fullscreen;
+          diag.log('foreground fullscreen: $fullscreen');
+        }
+        if (r['event'] == 'quit') {
+          diag.log('quit from tray');
+          diag.flush();
+          exit(0);
+        }
         // Reopening from the tray counts as an opening: re-check
         // for updates so a patch published while hidden is
         // noticed (throttled so repeated opens don't hammer
         // GitHub).
         if (r['event'] == 'open') {
+          diag.log('opened from tray');
           _windowVisible = true;
           final last = _lastCheckAt;
           if (last == null ||
               DateTime.now().difference(last) >
                   const Duration(seconds: 60)) {
-            _checkUpdates(silent: true);
+            _checkUpdates(silent: true, trigger: 'tray open');
           }
         }
-      } catch (_) {}
+      } catch (e) {
+        diag.log('tray poll failed: $e');
+      }
     });
     _watchTimer?.cancel();
     _watchTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
@@ -538,7 +706,9 @@ class _ClosetHomeState extends State<ClosetHome> {
       try {
         final r = await RustBridge.watchTray();
         _logLines(r['log']);
-      } catch (_) {}
+      } catch (e) {
+        diag.log('tray watcher failed: $e');
+      }
     });
   }
 
@@ -629,6 +799,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Future<void> _dismissChangelog() async {
+    diag.log('changelog dismissed');
     final fp = (_changelog?['fingerprint'] ?? '').toString();
     setState(() => _changelog = null);
     if (fp.isNotEmpty) {
@@ -638,8 +809,15 @@ class _ClosetHomeState extends State<ClosetHome> {
     }
   }
 
-  Future<void> _checkUpdates({bool silent = false}) async {
-    if (_updateChecking || _updateDownloading) return;
+  Future<void> _checkUpdates(
+      {bool silent = false, String trigger = 'periodic'}) async {
+    if (_updateChecking || _updateDownloading) {
+      diag.log('update check skipped ($trigger): '
+          '${_updateDownloading ? 'download in progress' : 'check already running'}');
+      return;
+    }
+    final checkSw = Stopwatch()..start();
+    final checkTrigger = silent ? trigger : 'manual';
     final manual = !silent;
     _updateChecking = true;
     _lastCheckAt = DateTime.now();
@@ -659,6 +837,11 @@ class _ClosetHomeState extends State<ClosetHome> {
         _logLine(r['patch'] == true
             ? 'Patched build found: v${r['version']} (same version, newer build) — installing automatically, no press needed.'
             : 'Update found: v${r['version']} (you have v$appVersion) — installing automatically, no press needed.');
+        diag.log('update check ($checkTrigger, '
+            '${checkSw.elapsedMilliseconds} ms): v${r['version']} '
+            '${r['patch'] == true ? 'patched build' : 'newer version'}, '
+            'asset ${r['asset_name']} ${r['asset_size']} bytes, '
+            'digest ${((r['asset_digest'] ?? '').toString().length > 19 ? (r['asset_digest']).toString().substring(0, 19) : (r['asset_digest'] ?? 'none'))}');
         _diag('Auto-update: v${r['version']} found · ${_clock(DateTime.now())}');
         if (manual) _manualInstallPending = true;
         // A periodic check must not lose a manual install that
@@ -692,19 +875,22 @@ class _ClosetHomeState extends State<ClosetHome> {
         } else {
           _diag(
               'Auto-update: on · checked ${_clock(DateTime.now())} · up to date');
+          diag.log('update check ($checkTrigger, '
+              '${checkSw.elapsedMilliseconds} ms): up to date '
+              'v$appVersion');
         }
       } else {
         _updateFailures++;
         final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
         _diag('Auto-update: check failed · retry in ~$retry min');
         _logLine(
-            "Update check failed (couldn't reach GitHub); retrying in ~$retry min with backoff.");
+            "Update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms; couldn't reach GitHub); retrying in ~$retry min with backoff.");
       }
     } catch (e) {
       _updateFailures++;
       final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
       _diag('Auto-update: check failed · retry in ~$retry min');
-      _logLine('ERROR: update check failed: $e');
+      _logLine('ERROR: update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $e');
     } finally {
       _updateChecking = false;
       if (manual && !_updateDownloading) _setProgress('', 0);
@@ -793,6 +979,7 @@ class _ClosetHomeState extends State<ClosetHome> {
           'Could not save settings before restart: ${r['error'] ?? 'unknown error'}');
     }
     _logLine('Settings saved before update restart.');
+    diag.flush();
   }
 
   Future<void> _downloadAndInstallUpdate(
@@ -831,6 +1018,9 @@ class _ClosetHomeState extends State<ClosetHome> {
     });
     File? dest;
     var staged = false;
+    final downloadSw = Stopwatch()..start();
+    _logLine('Update download start: $name '
+        '(${info['asset_size']} bytes, ${auto ? 'automatic, paced' : 'manual'}).');
     try {
       // Reuse an already-verified staged download (e.g. deferred
       // by a fullscreen app after downloading) instead of fetching
@@ -904,7 +1094,8 @@ class _ClosetHomeState extends State<ClosetHome> {
       _stagedInstaller = dest.path;
       _stagedFingerprint = fingerprint;
       _logLine(
-          'Update: verified $name (SHA-256 ${verified['sha256']}).');
+          'Update: verified $name (SHA-256 ${verified['sha256']}) '
+          'in ${downloadSw.elapsedMilliseconds} ms.');
       // Restart gates, checked after download/verify so the
       // installer downloads/verifies silently during a
       // fullscreen game (no focus steal, no prompt) and only
@@ -955,7 +1146,7 @@ class _ClosetHomeState extends State<ClosetHome> {
       exit(0);
     } catch (e) {
       _setProgress('', 0);
-      _logLine('ERROR: update to v$version failed: $e');
+      _logLine('ERROR: update to v$version failed after ${downloadSw.elapsedMilliseconds} ms: $e');
       if (!staged) {
         // Bad download: never reuse it.
         _stagedInstaller = '';
@@ -1000,6 +1191,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   }
 
   Future<void> _reinstallPatch() async {
+    _logLine('Reinstall / patch requested (manual).');
     _diag('Auto-update: preparing reinstall…');
     try {
       final resp = await http.get(
@@ -1070,36 +1262,7 @@ class _ClosetHomeState extends State<ClosetHome> {
   // PNGs, mirroring File Namer AI.
   // Stable filenames, overwritten each run, in the Downloads folder.
 
-  Directory _downloadsDir() {
-    // Resolve the real Downloads known folder: it is often
-    // redirected (OneDrive, another drive), so assuming it lives
-    // inside the user profile can be the wrong place entirely.
-    try {
-      final r = Process.runSync('reg', [
-        'query',
-        r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
-        '/v',
-        '{374DE290-123F-4565-9164-39C4925E467B}',
-      ]);
-      if (r.exitCode == 0) {
-        final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-            .firstMatch(r.stdout.toString());
-        var path = m?.group(1)?.trim() ?? '';
-        path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
-          return Platform.environment[mm.group(1)] ?? mm.group(0)!;
-        });
-        if (path.isNotEmpty) return Directory(path);
-      }
-    } catch (_) {
-      // Fall through to the profile default below.
-    }
-    final home = Platform.environment['USERPROFILE'];
-    if (home != null && home.isNotEmpty) {
-      return Directory(p.join(home, 'Downloads'));
-    }
-    return Directory(
-        p.join(Directory.systemTemp.path, 'UtilityCloset-screenshots'));
-  }
+  Directory _downloadsDir() => resolveDownloadsDir();
 
   Future<void> _openScreenshotFolder() async {
     final dir = _downloadsDir();
@@ -1194,7 +1357,9 @@ class _ClosetHomeState extends State<ClosetHome> {
         setState(
             () => _shotStatus = 'Saved $saved screenshot(s) to ${dir.path}');
       }
+      _logLine('Screenshot capture: $saved file(s) saved to Downloads.');
     } catch (e) {
+      _logLine('ERROR: screenshot capture failed: $e');
       if (mounted) setState(() => _shotStatus = 'Screenshot failed: $e');
     } finally {
       if (mounted) {
@@ -1214,7 +1379,12 @@ class _ClosetHomeState extends State<ClosetHome> {
   // Operations with their own detailed dialog set _suppressDone.
   Future<void> _runBusy(Future<void> Function() fn,
       {String? label, String? done}) async {
-    if (_busy) return;
+    if (_busy) {
+      diag.log('action skipped (busy): ${label ?? 'operation'}');
+      return;
+    }
+    final actionSw = Stopwatch()..start();
+    diag.log('action start: ${label ?? 'operation'}');
     _suppressDone = false;
     setState(() {
       _busy = true;
@@ -1222,10 +1392,21 @@ class _ClosetHomeState extends State<ClosetHome> {
       _progressValue = null; // indeterminate until a step sets it
     });
     Object? error;
+    StackTrace? errorStack;
     try {
       await fn();
-    } catch (e) {
+    } catch (e, st) {
       error = e;
+      errorStack = st;
+    }
+    diag.log('action ${error == null ? 'ok' : 'failed'}: '
+        '${label ?? 'operation'} in ${actionSw.elapsedMilliseconds} ms'
+        '${error == null ? '' : ' ($error)'}');
+    diag.flush();
+    // Handled action failures are logged above, not crash
+    // reports — crash files are for uncaught errors/panics.
+    if (errorStack != null) {
+      diag.log('action failure stack: $errorStack');
     }
     if (mounted) {
       setState(() {
@@ -2503,7 +2684,8 @@ class _ClosetHomeState extends State<ClosetHome> {
       FilledButton(
           onPressed: () async {
             await Clipboard.setData(ClipboardData(text: _log));
-            _logLine('Log copied to clipboard.');
+            _logLine('Log copied to clipboard. Persistent log: '
+                'utilitycloset-diagnostics.log in %APPDATA%\\UtilityCloset.');
           },
           child: const Text('Copy Log')),
       const SizedBox(height: 8),

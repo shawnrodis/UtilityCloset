@@ -44,6 +44,19 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-27: diagnostics and crash reports. The Log page
+is now mirrored (redacted, rotating, always on) to
+%APPDATA%\UtilityCloset\utilitycloset-diagnostics.log, with
+startup/display/elevation, lifecycle and tray changes, every
+tool action's result and duration, registry toggle
+before/after, tool exit codes, and update trigger/timing.
+Uncaught errors and Rust panics (contained at every FFI export)
+write a timestamped UtilityCloset-crash-<timestamp>.log —
+version, error, stack/backtrace, recent log tail, never
+overwritten — into your real Downloads folder. Same v1.2.6,
+rebuilt in place; the in-app update check offers it as a
+patched build.
+
 Patched 2026-12-27: tray readback no longer trusts the bulk registry dump for absent verdicts — probe proved IsPromoted writes landed (direct query 0x1 in both views) while bulk readback reported 71 of 99 forever. Parser is token-based (REG_EXPAND_SZ paths included) and every parser-absent entry is verified by direct per-entry query before counting. Probe and Explorer-stop escalation removed; watcher does plain writes only, Explorer restarts once after a toggle for immediate effect.
 
 Patched 2026-12-26: tray promotion now forces the 64-bit

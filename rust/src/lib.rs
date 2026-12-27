@@ -76,7 +76,9 @@ fn new_cmd(program: &str) -> Command {
 
 /// On-disk log readable without the app (%APPDATA%\UtilityCloset\
 /// utilitycloset.log) — Dec 27 crash-on-open left Shawn with no
-/// way to pull logs from inside a crashing app.
+/// way to pull logs from inside a crashing app. Panics also
+/// write a timestamped crash report to Downloads (see
+/// write_crash_report); this file is its pre-registration tail.
 fn disk_log(msg: &str) {
     let Ok(appdata) = std::env::var("APPDATA") else { return };
     let dir = PathBuf::from(appdata).join("UtilityCloset");
@@ -91,34 +93,357 @@ fn disk_log(msg: &str) {
     }
 }
 
+const CRASH_APP_NAME: &str = "UtilityCloset";
+
+/// Log tailed by a crash report before Dart registers the
+/// persistent diagnostics log: the on-disk log below.
+fn fallback_log_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata)
+            .join("UtilityCloset")
+            .join("utilitycloset.log");
+    }
+    std::env::temp_dir().join("utilitycloset.log")
+}
+
+/// Panic containment for exports whose body already returns a
+/// JSON string pointer.
+fn ffi_guard_ptr(
+    name: &str,
+    f: impl FnOnce() -> *mut c_char,
+) -> *mut c_char {
+    install_panic_hook();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => json_ptr(serde_json::json!({
+            "ok": false,
+            "error": format!("{name} failed internally (contained); a crash report was written to Downloads"),
+            "log": [format!("ERROR: {name} failed internally and was contained; the app stays open. A crash report was written to Downloads.")],
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash reports + diagnostics containment
+//
+// A Rust panic writes <App>-crash-<timestamp>.log into the real
+// Downloads folder (Windows Known Folder, so a redirected
+// D:\Downloads is honoured; ~/Downloads elsewhere): version,
+// panic message/location, backtrace when available, and the
+// recent diagnostics log tail. Never overwrites, throttled so a
+// repeating panic cannot fill Downloads, and redacted (profile
+// paths, usernames, UNC hosts) because the file is meant to be
+// sent for diagnosis. The Dart side registers the Downloads
+// folder it resolved and the diagnostics log path via
+// set_crash_context; before that (crash on opening) the Rust
+// side resolves Downloads itself and tails the fallback log.
+// ---------------------------------------------------------------------------
+
+static CRASH_CONTEXT: std::sync::Mutex<Option<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(None);
+static CRASH_WRITTEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CRASH_LAST: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+static CRASH_IN_HOOK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn set_crash_context(downloads: PathBuf, log_file: PathBuf) {
+    if let Ok(mut slot) = CRASH_CONTEXT.lock() {
+        *slot = Some((downloads, log_file));
+    }
+    install_panic_hook();
+}
+
+#[cfg(windows)]
+fn downloads_dir() -> PathBuf {
+    // SHGetKnownFolderPath(FOLDERID_Downloads) — the real Known
+    // Folder, which may be redirected off the profile drive.
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        data1: 0x374de290,
+        data2: 0x123f,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut std::ffi::c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_DOWNLOADS,
+            0,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        if hr == 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(
+                std::slice::from_raw_parts(raw, len),
+            );
+            CoTaskMemFree(raw as *mut std::ffi::c_void);
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join("Downloads");
+        }
+    }
+    std::env::temp_dir()
+}
+
+#[cfg(not(windows))]
+fn downloads_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join("Downloads");
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Strip profile paths / usernames / UNC hosts from crash text.
+fn redact_sensitive(text: &str) -> String {
+    let mut out = text.to_string();
+    for (var, label) in [
+        ("APPDATA", "%APPDATA%"),
+        ("LOCALAPPDATA", "%LOCALAPPDATA%"),
+        ("USERPROFILE", "~"),
+        ("HOME", "~"),
+        ("TEMP", "%TEMP%"),
+        ("TMP", "%TEMP%"),
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            if v.len() > 3 {
+                out = out.replace(&v, label);
+                out = out.replace(&v.replace('\\', "/"), label);
+            }
+        }
+    }
+    // Generic shapes: C:\Users\<name>\, /Users/<name>/,
+    // /home/<name>/, \\<host>\.
+    for marker in ["\\Users\\", "/Users/", "/home/"] {
+        let lower = out.to_ascii_lowercase();
+        let needle = marker.to_ascii_lowercase();
+        let mut rebuilt = String::new();
+        let mut rest = out.as_str();
+        let mut rest_lower = lower.as_str();
+        while let Some(pos) = rest_lower.find(&needle) {
+            let after = pos + marker.len();
+            let tail = &rest[after..];
+            let end = tail
+                .find(|c| c == '\\' || c == '/' || c == ' ' || c == '"')
+                .unwrap_or(tail.len());
+            rebuilt.push_str(&rest[..after]);
+            rebuilt.push_str("<user>");
+            rest = &tail[end..];
+            rest_lower = &rest_lower[after + end..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    // UNC host: \\HOST\share
+    {
+        let mut rebuilt = String::new();
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find("\\\\") {
+            let after = pos + 2;
+            let tail = &rest[after..];
+            match tail.find('\\') {
+                Some(end) if end > 0 && !tail[..end].contains(' ') => {
+                    rebuilt.push_str(&rest[..pos]);
+                    rebuilt.push_str("\\\\<host>");
+                    rest = &tail[end..];
+                }
+                _ => break,
+            }
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
+}
+
+fn crash_log_tail(log_file: &PathBuf) -> String {
+    let Ok(text) = std::fs::read_to_string(log_file) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(200);
+    let tail = lines[start..].join("\n");
+    if tail.len() > 32768 {
+        let mut cut = tail.len() - 32768;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail[cut..].to_string()
+    } else {
+        tail
+    }
+}
+
+/// Write one crash report; returns its path. Throttled: at most
+/// 5 per process, same signature at most once a minute. Never
+/// overwrites an existing file. Never panics.
+fn write_crash_report(kind: &str, message: &str, backtrace: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    let signature = format!("{kind}:{message}");
+    {
+        let mut last = CRASH_LAST.lock().ok()?;
+        if let Some((sig, when)) = last.as_ref() {
+            if *sig == signature && when.elapsed() < Duration::from_secs(60) {
+                return None;
+            }
+        }
+        if CRASH_WRITTEN.load(std::sync::atomic::Ordering::SeqCst) >= 5 {
+            return None;
+        }
+        *last = Some((signature, std::time::Instant::now()));
+    }
+    CRASH_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (dir, log_file) = match CRASH_CONTEXT.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some((d, l)) => (d.clone(), l.clone()),
+            None => (downloads_dir(), fallback_log_path()),
+        },
+        Err(_) => (downloads_dir(), fallback_log_path()),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut file = None;
+    let mut path = PathBuf::new();
+    for i in 1..=99 {
+        let name = if i == 1 {
+            format!("{CRASH_APP_NAME}-crash-{stamp}.log")
+        } else {
+            format!("{CRASH_APP_NAME}-crash-{stamp}-{i}.log")
+        };
+        path = dir.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let mut file = file?;
+    let tail = crash_log_tail(&log_file);
+    let body = format!(
+        "{CRASH_APP_NAME} crash report\ntime: {}\nversion: {}\nos: {} {}\nkind: {kind}\nerror: {message}\n\nbacktrace:\n{}\n\nrecent log tail:\n{}\n",
+        chrono::Local::now().to_rfc3339(),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if backtrace.trim().is_empty() {
+            "(not available)"
+        } else {
+            backtrace.trim()
+        },
+        if tail.trim().is_empty() {
+            "(empty)"
+        } else {
+            tail.trim()
+        },
+    );
+    file.write_all(redact_sensitive(&body).as_bytes()).ok()?;
+    // Log line (basename only) into the diagnostics log itself.
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let _ = writeln!(
+            log,
+            "{} crash report written to Downloads: {name} ({kind})",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+        );
+    }
+    Some(path)
+}
+
 fn install_panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::panic::set_hook(Box::new(|info| {
-            let loc = info.location()
-                .map(|l| format!("{}:{}", l.file(), l.line()))
-                .unwrap_or_default();
-            disk_log(&format!("PANIC {loc}: {info}"));
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Re-entry guard: a failure inside the hook must not
+            // recurse or abort the process from the hook itself.
+            if !CRASH_IN_HOOK.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let loc = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()))
+                    .unwrap_or_default();
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "panic".to_string()
+                };
+                let bt = std::backtrace::Backtrace::force_capture().to_string();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    write_crash_report(
+                        "rust panic",
+                        &format!("{loc}: {payload}"),
+                        &bt,
+                    );
+                }));
+                CRASH_IN_HOOK.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            previous(info);
         }));
     });
 }
 
 /// FFI panic containment: a Rust panic must never unwind across
-/// the C ABI into Dart (that aborts the whole app — Dec 27
-/// crash on opening). Every startup/watcher/audit export runs
-/// through here; failure returns honest JSON instead.
+/// the C ABI into Dart (that aborts the whole app). Failure
+/// returns honest JSON; the panic hook has already written the
+/// crash report to Downloads.
 fn ffi_guard(name: &str, f: impl FnOnce() -> serde_json::Value) -> *mut c_char {
     install_panic_hook();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => json_ptr(v),
-        Err(_) => {
-            disk_log(&format!("ffi_guard: {name} panicked, contained"));
-            json_ptr(serde_json::json!({
-                "ok": false,
-                "error": format!("{name} failed internally (contained); see %APPDATA%\\UtilityCloset\\utilitycloset.log"),
-                "log": [format!("ERROR: {name} failed internally and was contained; the app stays open. Detail in %APPDATA%\\UtilityCloset\\utilitycloset.log")],
-            }))
-        }
+        Err(_) => json_ptr(serde_json::json!({
+            "ok": false,
+            "kind": "error",
+            "error": format!("{name} failed internally (contained); a crash report was written to Downloads"),
+            "log": [format!("ERROR: {name} failed internally and was contained; the app stays open. A crash report was written to Downloads.")],
+        })),
     }
 }
 
@@ -156,6 +481,22 @@ fn timestamp() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
+/// Actual elevation of this process (the runner manifest asks
+/// for requireAdministrator, but the log should state the
+/// fact, not the request).
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    unsafe { IsUserAnAdmin() != 0 }
+}
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    false
+}
+
 fn computer_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into())
 }
@@ -168,7 +509,14 @@ fn run_ps(script: &str) -> Result<String, String> {
         .output()
         .map_err(|e| format!("Failed to run PowerShell: {e}"))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        return Err(format!(
+            "PowerShell exited {}: {}",
+            out.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into()),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -193,6 +541,13 @@ fn run_logged(program: &str, args: &[&str]) -> (bool, Vec<String>) {
                     }
                 }
             }
+            log.push(format!(
+                "{program} exited {}",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ));
             (ok && o.status.success(), log)
         }
         Err(e) => (false, vec![format!("Failed to run {program}: {e}")]),
@@ -767,6 +1122,7 @@ fn get_states_value() -> serde_json::Value {
         "backup_dir": backup_dir().to_string_lossy(),
         "backup_file_path": backup_file_path().to_string_lossy(),
         "computer": computer_name(),
+        "elevated": is_elevated(),
     })
 }
 
@@ -4139,7 +4495,27 @@ pub extern "C" fn uc_free_string(ptr: *mut c_char) {
 
 #[no_mangle]
 pub extern "C" fn uc_version() -> *mut c_char {
+    ffi_guard_ptr("uc_version", move || {
     string_to_ptr(format!("{APP_VERSION}-rust"))
+    })
+}
+
+/// Dart registers the resolved Downloads folder and the
+/// persistent diagnostics log path so a Rust panic writes its
+/// crash report there with the log tail. Also installs the
+/// panic hook. (Two-string signature, unlike the JSON exports.)
+#[no_mangle]
+pub extern "C" fn uc_set_crash_context(
+    downloads: *const c_char,
+    log_file: *const c_char,
+) {
+    let d = cstr_to_string(downloads);
+    let l = cstr_to_string(log_file);
+    if !d.is_empty() && !l.is_empty() {
+        set_crash_context(PathBuf::from(d), PathBuf::from(l));
+    } else {
+        install_panic_hook();
+    }
 }
 
 #[no_mangle]
@@ -4149,51 +4525,66 @@ pub extern "C" fn uc_get_states(_input: *const c_char) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn uc_load_config(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_load_config", move || {
     json_ptr(serde_json::json!({ "drives": drives_to_json(&load_config_vec()) }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_save_config(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_save_config", move || {
     let drives = parse_drives(&cstr_to_string(input));
     let path = config_path().to_string_lossy().to_string();
     match save_config_vec(&drives) {
         Ok(()) => json_ptr(serde_json::json!({ "ok": true, "path": path, "count": drives.len() })),
         Err(e) => json_ptr(serde_json::json!({ "ok": false, "path": path, "count": drives.len(), "error": e })),
     }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_load_existing(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_load_existing", move || {
     let (drives, log) = load_existing_vec(&parse_drives(&cstr_to_string(input)));
     json_ptr(serde_json::json!({ "drives": drives_to_json(&drives), "log": log }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_map_drives(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_map_drives", move || {
     let (drives, log, mapped) = map_drives_vec(&parse_drives(&cstr_to_string(input)));
     json_ptr(serde_json::json!({ "drives": drives_to_json(&drives), "log": log, "mapped": mapped }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_disconnect_drives(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_disconnect_drives", move || {
     let log = disconnect_drives_vec(&parse_drives(&cstr_to_string(input)));
     json_ptr(log_json(log))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_refresh_printers(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_refresh_printers", move || {
     let (printers, log) = refresh_printers_vec();
     json_ptr(serde_json::json!({ "printers": printers, "log": log }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_add_printers(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_add_printers", move || {
     let (log, added, printers) = add_printers_vec(&parse_printer_paths(&cstr_to_string(input)));
     json_ptr(serde_json::json!({ "log": log, "added": added, "printers": printers }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_remove_printer(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_remove_printer", move || {
     let name = parse_name_input(&cstr_to_string(input));
     let mut log = vec![format!("Removing printer {name} ...")];
     let (ok, mut lines) = run_logged("rundll32", &["printui.dll,PrintUIEntry", "/dl", "/n", &name]);
@@ -4202,27 +4593,33 @@ pub extern "C" fn uc_remove_printer(input: *const c_char) -> *mut c_char {
     let (printers, mut plog) = refresh_printers_vec();
     log.append(&mut plog);
     json_ptr(serde_json::json!({ "log": log, "printers": printers }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_set_default_printer(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_set_default_printer", move || {
     let name = parse_name_input(&cstr_to_string(input));
     let mut log = vec![format!("Setting {name} as default printer ...")];
     let (_, mut lines) = run_logged("rundll32", &["printui.dll,PrintUIEntry", "/y", "/n", &name]);
     log.append(&mut lines);
     json_ptr(log_json(log))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_detect_monitors(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_detect_monitors", move || {
     let (monitors, summary, log, layout_path) = detect_monitors_vec();
     json_ptr(serde_json::json!({
         "monitors": monitors, "summary": summary, "log": log, "layout_path": layout_path
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_export_backup(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_export_backup", move || {
     let raw = cstr_to_string(input);
     let drives = parse_drives(&raw);
     // Printer rows live beside the drives in the same JSON object
@@ -4237,24 +4634,30 @@ pub extern "C" fn uc_export_backup(input: *const c_char) -> *mut c_char {
         "log": log, "path": path,
         "drive_count": dc, "printer_count": pc, "monitor_count": mc
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_import_backup(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_import_backup", move || {
     let (drives, printer_rows, log) = import_backup_vec();
     json_ptr(serde_json::json!({
         "drives": drives_to_json(&drives), "printer_rows": printer_rows, "log": log
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_monitor_layout(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_monitor_layout", move || {
     let log = apply_monitor_layout_vec(&parse_monitors(&cstr_to_string(input)));
     json_ptr(log_json(log))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_monitor_layout_file(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_monitor_layout_file", move || {
     let dir = backup_dir();
     let standalone = dir.join("Monitor-Layout.json");
     let text = std::fs::read_to_string(&standalone)
@@ -4276,26 +4679,40 @@ pub extern "C" fn uc_apply_monitor_layout_file(_input: *const c_char) -> *mut c_
             "monitors": []
         })),
     }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_delete_backups(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_delete_backups", move || {
     let (log, deleted) = delete_backups_vec();
     json_ptr(serde_json::json!({ "log": log, "deleted": deleted }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_run_sfc(_input: *const c_char) -> *mut c_char {
-    // Egui logged the launch line unconditionally, even though the
-    // spawn result is ignored.
-    let _ = new_cmd("cmd")
+    ffi_guard_ptr("uc_run_sfc", move || {
+    // SFC runs in its own console window (its output is the
+    // point), so there is no exit code to capture here — log
+    // the spawn outcome and say so, instead of ignoring it.
+    let log = match new_cmd("cmd")
         .args(["/c", "start", "cmd", "/k", "sfc", "/scannow"])
-        .spawn();
-    json_ptr(serde_json::json!({ "log": ["Launching sfc /scannow in a new window..."] }))
+        .spawn()
+    {
+        Ok(_) => vec![
+            "Launching sfc /scannow in a new window...".to_string(),
+            "SFC runs in that window; its exit code is not captured here.".to_string(),
+        ],
+        Err(e) => vec![format!("ERROR: could not launch sfc /scannow: {e}")],
+    };
+    json_ptr(serde_json::json!({ "log": log }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_run_dism(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_run_dism", move || {
     let raw = cstr_to_string(input);
     let (args, label) = match serde_json::from_str::<serde_json::Value>(&raw) {
         Ok(v) => {
@@ -4316,12 +4733,20 @@ pub extern "C" fn uc_run_dism(input: *const c_char) -> *mut c_char {
     let mut cmd_args: Vec<String> = vec!["/c".into(), "start".into(), "cmd".into(), "/k".into(), "DISM.exe".into()];
     cmd_args.extend(args);
     let refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-    let _ = new_cmd("cmd").args(&refs).spawn();
-    json_ptr(serde_json::json!({ "log": [format!("Launching DISM {label} in a new window...")] }))
+    let log = match new_cmd("cmd").args(&refs).spawn() {
+        Ok(_) => vec![
+            format!("Launching DISM {label} in a new window..."),
+            "DISM runs in that window; its exit code is not captured here.".to_string(),
+        ],
+        Err(e) => vec![format!("ERROR: could not launch DISM {label}: {e}")],
+    };
+    json_ptr(serde_json::json!({ "log": log }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_clear_display_cache(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_clear_display_cache", move || {
     let mut log: Vec<String> = Vec::new();
     for k in [
         r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration",
@@ -4334,13 +4759,27 @@ pub extern "C" fn uc_clear_display_cache(_input: *const c_char) -> *mut c_char {
     }
     log.push("Done. RESTART your PC to finish the display cache reset.".to_string());
     json_ptr(log_json(log))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_rebuild_icon_cache(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_rebuild_icon_cache", move || {
     let mut log = vec!["Clearing icon cache...".to_string()];
-    let _ = new_cmd("ie4uinit.exe").arg("-ClearIconCache").status();
-    let _ = new_cmd("taskkill").args(["/IM", "explorer.exe", "/F"]).status();
+    match new_cmd("ie4uinit.exe").arg("-ClearIconCache").status() {
+        Ok(st) => log.push(format!(
+            "ie4uinit -ClearIconCache exited {}",
+            st.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+        )),
+        Err(e) => log.push(format!("ie4uinit failed to run: {e}")),
+    }
+    match new_cmd("taskkill").args(["/IM", "explorer.exe", "/F"]).status() {
+        Ok(st) => log.push(format!(
+            "taskkill explorer exited {}",
+            st.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+        )),
+        Err(e) => log.push(format!("taskkill failed to run: {e}")),
+    }
     std::thread::sleep(Duration::from_secs(2));
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let _ = std::fs::remove_file(format!("{local}\\IconCache.db"));
@@ -4352,24 +4791,46 @@ pub extern "C" fn uc_rebuild_icon_cache(_input: *const c_char) -> *mut c_char {
             }
         }
     }
-    let _ = new_cmd("explorer.exe").spawn();
-    log.push("Explorer restarted. Icon cache will rebuild.".to_string());
+    match new_cmd("explorer.exe").spawn() {
+        Ok(_) => log.push("Explorer restarted. Icon cache will rebuild.".to_string()),
+        Err(e) => log.push(format!(
+            "ERROR: Explorer did not restart ({e}) — start explorer.exe manually."
+        )),
+    }
     json_ptr(log_json(log))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_reboot(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_reboot", move || {
     let ok = new_cmd("shutdown")
         .args(["/r", "/f", "/t", "5"])
         .spawn()
         .is_ok();
     json_ptr(serde_json::json!({ "ok": ok, "log": [] }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_restart_explorer(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_restart_explorer", move || {
     restart_explorer_vec();
     json_ptr(serde_json::json!({ "ok": true, "log": [] }))
+    })
+}
+
+fn state_value(id: &str) -> Option<bool> {
+    match id {
+        "forced_shutdown" => Some(is_forced_shutdown()),
+        "instant_close_frozen" => Some(is_instant_close_frozen()),
+        "welcome_experience_on" => Some(is_welcome_experience_on()),
+        "copilot_enabled" => Some(is_copilot_enabled()),
+        "classic_context_menu" => Some(is_classic_context_menu()),
+        "start_with_windows" => Some(is_start_with_windows()),
+        "hide_shortcut_arrows" => Some(is_hide_shortcut_arrows()),
+        _ => None,
+    }
 }
 
 fn apply_toggle_json(
@@ -4380,6 +4841,7 @@ fn apply_toggle_json(
     off_msg: &str,
     fail_msg: &str,
 ) -> serde_json::Value {
+    let before = state_value(id);
     let ok = apply(on);
     if ok {
         record_intended(&[(id, on)]);
@@ -4397,11 +4859,30 @@ fn apply_toggle_json(
     } else {
         log.push(fail_msg.to_string());
     }
-    serde_json::json!({ "ok": ok, "log": log, "states": get_states_value() })
+    let states = get_states_value();
+    // Before/after readback (non-sensitive booleans only), so a
+    // toggle that reports success but does not stick is visible
+    // in the log without an Audit run.
+    log.push(format!(
+        "state {id}: before {}, requested {}, readback {}",
+        match before {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        },
+        if on { "on" } else { "off" },
+        match states.get(id).and_then(|v| v.as_bool()) {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        }
+    ));
+    serde_json::json!({ "ok": ok, "log": log, "states": states })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_forced_shutdown(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_forced_shutdown", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
         "forced_shutdown", on,
@@ -4410,10 +4891,12 @@ pub extern "C" fn uc_apply_forced_shutdown(input: *const c_char) -> *mut c_char 
         "Forced shutdown OFF: Windows will show the \"apps are preventing shutdown\" warning again.",
         "Failed to change the forced-shutdown setting — the toggle was left unchanged.",
     ))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_instant_close_frozen(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_instant_close_frozen", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
         "instant_close_frozen", on,
@@ -4422,10 +4905,12 @@ pub extern "C" fn uc_apply_instant_close_frozen(input: *const c_char) -> *mut c_
         "Instant close OFF: frozen-app and shutdown timeouts restored to Windows defaults.",
         "Failed to change the instant-close setting — the toggle was left unchanged.",
     ))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_welcome_experience(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_welcome_experience", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
         "welcome_experience_on", on,
@@ -4434,10 +4919,12 @@ pub extern "C" fn uc_apply_welcome_experience(input: *const c_char) -> *mut c_ch
         "Windows welcome experience OFF: the post-update setup screen is suppressed.",
         "Failed to change the welcome-experience setting — the toggle was left unchanged.",
     ))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_show_all_tray_icons(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_show_all_tray_icons", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     let (applied, mut log) = apply_show_all_tray_icons(on);
     if applied {
@@ -4462,10 +4949,12 @@ pub extern "C" fn uc_apply_show_all_tray_icons(input: *const c_char) -> *mut c_c
         "checks": verify["checks"],
         "log": log,
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_copilot_enabled(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_copilot_enabled", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
         "copilot_enabled", on,
@@ -4474,10 +4963,12 @@ pub extern "C" fn uc_apply_copilot_enabled(input: *const c_char) -> *mut c_char 
         "Microsoft Copilot OFF: policy set.",
         "Failed to change the Copilot setting — the toggle was left unchanged.",
     ))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_classic_context_menu(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_classic_context_menu", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json(
         "classic_context_menu", on,
@@ -4486,34 +4977,42 @@ pub extern "C" fn uc_apply_classic_context_menu(input: *const c_char) -> *mut c_
         "Classic context menu OFF: the Windows 11 menu is back, full menu under Show more options (after Explorer restarts).",
         "Failed to change the context-menu setting — the toggle was left unchanged.",
     ))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_apply_start_with_windows(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_start_with_windows", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json("start_with_windows", on, apply_start_with_windows,
         "Start with Windows ON: Utility Closet will boot minimized to the tray.",
         "Start with Windows OFF: no longer starts at sign-in.",
         "Failed to change the start-with-Windows setting — the toggle was left unchanged."))
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_apply_close_to_tray(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_close_to_tray", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json("close_to_tray", on, apply_close_to_tray,
         "Close minimizes to tray ON: X hides the window; right-click the tray icon to Open or Quit.",
         "Close minimizes to tray OFF: X quits normally.",
         "Failed to change the close-to-tray setting."))
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_apply_hide_shortcut_arrows(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_apply_hide_shortcut_arrows", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(apply_toggle_json("hide_shortcut_arrows", on, apply_hide_shortcut_arrows,
         "Shortcut arrows hidden (after Explorer restarts).",
         "Shortcut arrows restored (after Explorer restarts).",
         "Failed to change the shortcut-arrow setting — the toggle was left unchanged."))
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_tray_start", move || {
     let v: serde_json::Value = serde_json::from_str(&cstr_to_string(input)).unwrap_or_default();
     let close = v.get("close_to_tray").and_then(|x| x.as_bool()).unwrap_or(false);
     let hide = v.get("hide").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -4521,15 +5020,19 @@ pub extern "C" fn uc_tray_start(input: *const c_char) -> *mut c_char {
     let ok = tray_win::start(close, hide);
     serde_json::json!({"ok": ok, "log": [if ok {"Tray icon active (right-click: Open / Quit). Close intercept installed on the main window."} else {"Tray icon started but the close intercept could not be installed on the main window — X may quit instead of hiding."}]})
     })
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_single_instance(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_single_instance", move || {
     let v: serde_json::Value = serde_json::from_str(&cstr_to_string(input)).unwrap_or_default();
     let tray = v.get("tray").and_then(|x| x.as_bool()).unwrap_or(false);
     json_ptr(serde_json::json!({"first": tray_win::claim_single_instance(tray)}))
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_tray_poll", move || {
     // Re-assert the close intercept: if it never landed or was
     // replaced, this heals it within one poll (700 ms).
     if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4542,6 +5045,7 @@ pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
         "window_visible": tray_win::window_visible(),
         "foreground_fullscreen": tray_win::foreground_fullscreen(),
     }))
+    })
 }
 #[no_mangle]
 pub extern "C" fn uc_watch_tray(_input: *const c_char) -> *mut c_char {
@@ -4549,54 +5053,71 @@ pub extern "C" fn uc_watch_tray(_input: *const c_char) -> *mut c_char {
 }
 #[no_mangle]
 pub extern "C" fn uc_uninstall_copilot_app(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_uninstall_copilot_app", move || {
     let message = uninstall_copilot_app();
     json_ptr(serde_json::json!({ "message": message, "still_present": copilot_still_present() }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_install_copilot_app(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_install_copilot_app", move || {
     let message = install_copilot_app();
     json_ptr(serde_json::json!({ "message": message }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_unpin_copilot_from_taskbar(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_unpin_copilot_from_taskbar", move || {
     json_ptr(serde_json::json!({ "removed": unpin_copilot_from_taskbar() }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_repin_copilot_to_taskbar(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_repin_copilot_to_taskbar", move || {
     json_ptr(serde_json::json!({ "result": repin_copilot_to_taskbar() }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_verify_copilot(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_verify_copilot", move || {
     let on = parse_bool_input(&cstr_to_string(input));
     json_ptr(verify_copilot_json(on))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_launch_copilot(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_launch_copilot", move || {
     json_ptr(serde_json::json!({ "launched": launch_copilot() }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_reset_defaults(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_reset_defaults", move || {
     let (log, states, explorer_restart_needed) = reset_defaults_vec();
     json_ptr(serde_json::json!({
         "log": log, "states": states, "explorer_restart_needed": explorer_restart_needed
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_audit_annoyances(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_audit_annoyances", move || {
     let fallback = serde_json::from_str::<serde_json::Value>(&cstr_to_string(input))
         .unwrap_or_else(|_| serde_json::json!({}));
     ffi_guard("uc_audit_annoyances", || audit_annoyances_json(&fallback))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_check_update(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_check_update", move || {
     // Single source of truth is the UI's displayed version, passed in
     // by Dart. Fall back to the Rust const only if Dart sends nothing,
     // so a missed Rust bump can never again report a same-version
@@ -4613,10 +5134,12 @@ pub extern "C" fn uc_check_update(input: *const c_char) -> *mut c_char {
         .and_then(|v| v.get("manual").and_then(|x| x.as_bool()))
         .unwrap_or(false);
     json_ptr(check_update_value(&current, manual))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_open_backup_folder(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_open_backup_folder", move || {
     let dir = backup_dir();
     let created = std::fs::create_dir_all(&dir).is_ok();
     let ok = created
@@ -4625,10 +5148,12 @@ pub extern "C" fn uc_open_backup_folder(_input: *const c_char) -> *mut c_char {
             .spawn()
             .is_ok();
     json_ptr(serde_json::json!({ "ok": ok, "path": dir.to_string_lossy() }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_dismiss_update(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_dismiss_update", move || {
     // Dismisses the post-update changelog note only. It never
     // blocks an automatic update.
     let text = cstr_to_string(input);
@@ -4641,10 +5166,12 @@ pub extern "C" fn uc_dismiss_update(input: *const c_char) -> *mut c_char {
     state.changelog_dismissed_fingerprint = fingerprint;
     let ok = save_update_state_to(&path, &state);
     json_ptr(serde_json::json!({ "ok": ok }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_record_pending_update(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_record_pending_update", move || {
     // Called after state is flushed, immediately before the
     // installer helper launches. Records what is about to be
     // installed plus the current build's marker, so the next
@@ -4664,10 +5191,12 @@ pub extern "C" fn uc_record_pending_update(input: *const c_char) -> *mut c_char 
     );
     let ok = save_update_state_to(&path, &state);
     json_ptr(serde_json::json!({ "ok": ok }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_reconcile_update(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_reconcile_update", move || {
     // Called synchronously from Dart's main() after the
     // single-instance claim, before runApp, so a crash anywhere in
     // startup still counts as the unproven first launch. Once per
@@ -4726,10 +5255,12 @@ pub extern "C" fn uc_reconcile_update(input: *const c_char) -> *mut c_char {
             json_ptr(serde_json::json!({ "action": "none" }))
         }
     }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_prove_first_launch(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_prove_first_launch", move || {
     // Called once startup has completed on a landed build: record
     // the fingerprint, arm the changelog, clear any failed block,
     // and delete the rollback backup — it has done its job.
@@ -4756,10 +5287,12 @@ pub extern "C" fn uc_prove_first_launch(input: *const c_char) -> *mut c_char {
         "changelog": changelog_value(&state, &current),
         "last_result": state.last_result,
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_update_state", move || {
     // Startup diagnostics + changelog. Reconcile already ran in
     // main() (once per process); this only reports, so a build
     // still owing first-launch proof is never mistaken for a
@@ -4789,10 +5322,12 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
             && state.pending_attempts >= 1,
         "failed_count": state.failed_count,
     }))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_verify_download(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_verify_download", move || {
     let text = cstr_to_string(input);
     let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -4803,10 +5338,12 @@ pub extern "C" fn uc_verify_download(input: *const c_char) -> *mut c_char {
         size,
         &get("asset_digest"),
     ))
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_launch_installer", move || {
     // Input: {"path": installer, "fingerprint": ..., "silent": bool,
     // "version": "1.2.6", "relaunch_tray": bool}
     // Do NOT run the installer directly: it would try to replace the
@@ -4840,6 +5377,7 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
             .spawn()
             .is_ok();
     json_ptr(serde_json::json!({ "ok": ok, "path": path, "silent": silent }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5354,6 +5892,40 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn redact_strips_profile_and_unc_host() {
+        let out = redact_sensitive(
+            r"failed C:\Users\bob\Docs\a.pdf on \\NASBOX\share\b.pdf",
+        );
+        assert!(!out.contains("bob"), "{out}");
+        assert!(!out.contains("NASBOX"), "{out}");
+        assert!(out.contains("a.pdf"), "{out}");
+    }
+
+    #[test]
+    fn crash_report_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("diag.log");
+        std::fs::write(&log, "recent line\n").unwrap();
+        set_crash_context(dir.clone(), log);
+        let a = write_crash_report("test", "boom one", "bt").unwrap();
+        let b = write_crash_report("test", "boom two", "bt").unwrap();
+        assert_ne!(a, b);
+        let body = std::fs::read_to_string(&a).unwrap();
+        assert!(body.contains("recent line"), "{body}");
+        assert!(a
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("UtilityCloset-crash-"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ffi_guard_contains_panic() {
         let ptr = ffi_guard("test_panic", || panic!("boom"));

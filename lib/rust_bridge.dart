@@ -27,6 +27,10 @@ typedef _NoArgNative = ffi.Pointer<Utf8> Function();
 typedef _NoArgDart = ffi.Pointer<Utf8> Function();
 typedef _FreeNative = ffi.Void Function(ffi.Pointer<Utf8>);
 typedef _FreeDart = void Function(ffi.Pointer<Utf8>);
+typedef _TwoStringVoidNative = ffi.Void Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _TwoStringVoidDart = void Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 
 class RustBridge {
   static ffi.DynamicLibrary? _lib;
@@ -302,6 +306,26 @@ class RustBridge {
           'version': version,
           'relaunch_tray': relaunchTray,
         }));
+  }
+
+  /// Register Downloads + persistent log path with the Rust
+  /// core so a panic writes its crash report there (with the
+  /// log tail). Best effort: the core resolves the Downloads
+  /// Known Folder itself if this never runs.
+  static void setCrashContext(String downloadsDir, String logPath) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<_TwoStringVoidNative,
+          _TwoStringVoidDart>('uc_set_crash_context');
+      final d = downloadsDir.toNativeUtf8();
+      final l = logPath.toNativeUtf8();
+      try {
+        fn(d, l);
+      } finally {
+        malloc.free(d);
+        malloc.free(l);
+      }
+    } catch (_) {}
   }
 
   static String version() => _callNoArg('uc_version');
