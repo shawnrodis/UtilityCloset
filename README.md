@@ -44,6 +44,24 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-28: the Log page and the Rust panic log now
+share one file, %APPDATA%\UtilityCloset\utilitycloset.log,
+bounded at 1 MiB from both writers (the old
+utilitycloset-diagnostics.log is moved onto it once), so the
+log is there even when the app will not open. Startup names
+arch/hidden/elevation, an hourly heartbeat proves a
+tray-resident session is alive, identical log lines are
+throttled with a repeat count, and update checks cache the
+release catalog with its ETag and log catalog age and last
+successful answer; a rate-limited or failed check says the
+catalog state is unknown instead of guessing, and draft or
+prerelease answers are refused. Check for updates and
+Reinstall / patch now lock (disabled, with progress) from the
+first press or the start of an automatic check/download until
+a terminal state — up to date, paused, failed, or installing —
+so a double-click cannot retrigger them, and the unlock reason
+is shown and logged. Same v1.2.6, rebuilt in place.
+
 Patched 2026-12-28: Copy Log now copies the newest ~24,000
 characters of whole, sanitized log lines with a header saying
 how many of the total lines are included (and verifies the

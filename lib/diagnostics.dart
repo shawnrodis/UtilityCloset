@@ -241,11 +241,33 @@ File? writeCrashReport({
   }
 }
 
+/// Repeat throttle: the identical message inside 60s is
+/// counted, not re-written; the count flushes ahead of the
+/// next different line. Pure decision, unit-tested.
+class RepeatThrottle {
+  String _last = '';
+  int _suppressed = 0;
+
+  /// Returns (writeThisLine, suppressedToFlushFirst).
+  (bool, int) decide(String message, bool withinWindow) {
+    if (withinWindow && message == _last) {
+      _suppressed++;
+      return (false, 0);
+    }
+    final flush = _suppressed;
+    _suppressed = 0;
+    _last = message;
+    return (true, flush);
+  }
+}
+
 class DiagnosticsLog {
   bool enabled = true;
   File? _file;
   final List<String> _buffer = [];
   int _bufferedBytes = 0;
+  final RepeatThrottle _throttle = RepeatThrottle();
+  DateTime? _lastWrittenAt;
 
   // Flush once the buffer is worth a disk write; callers also
   // flush explicitly at batch ends and before quitting for an
@@ -292,14 +314,30 @@ class DiagnosticsLog {
   void log(String message) {
     try {
       if (!enabled || _file == null) return;
-      final line = formatLogLine(DateTime.now(), redactSensitive(message));
-      _buffer.add(line);
-      _bufferedBytes += line.length + 1;
-      if (_buffer.length >= _flushLineThreshold ||
-          _bufferedBytes >= _flushByteThreshold) {
-        flush();
+      final now = DateTime.now();
+      final within = _lastWrittenAt != null &&
+          now.difference(_lastWrittenAt!) <
+              const Duration(seconds: 60);
+      final (write, suppressed) = _throttle.decide(message, within);
+      if (suppressed > 0) {
+        _queue('diagnostics repeat throttle: $suppressed '
+            'identical line(s) suppressed in the last minute');
+      }
+      if (write) {
+        _lastWrittenAt = now;
+        _queue(message);
       }
     } catch (_) {}
+  }
+
+  void _queue(String message) {
+    final line = formatLogLine(DateTime.now(), redactSensitive(message));
+    _buffer.add(line);
+    _bufferedBytes += line.length + 1;
+    if (_buffer.length >= _flushLineThreshold ||
+        _bufferedBytes >= _flushByteThreshold) {
+      flush();
+    }
   }
 
   /// Append buffered lines to the file, rotating first if the

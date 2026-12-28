@@ -30,6 +30,17 @@ void main() {
     });
   });
 
+  group('RepeatThrottle', () {
+    test('identical lines count, different line flushes', () {
+      final throttle = RepeatThrottle();
+      expect(throttle.decide('a', true), (true, 0));
+      expect(throttle.decide('a', true), (false, 0));
+      expect(throttle.decide('a', true), (false, 0));
+      expect(throttle.decide('b', true), (true, 2));
+      expect(throttle.decide('b', false), (true, 0));
+    });
+  });
+
   group('formatLogLine', () {
     test('flattens newlines so entries cannot be forged', () {
       final line = formatLogLine(DateTime(2026, 12, 19), 'a\nb\r\nc');

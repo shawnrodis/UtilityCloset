@@ -12,8 +12,10 @@
 // Sidebar (210px in egui): heading "Utility Closet", version,
 // nav list, "Check for updates" + status, "About".
 // Diagnostics: the Log page is mirrored (redacted, rotating,
-// always on) to %APPDATA%\UtilityCloset\
-// utilitycloset-diagnostics.log, so tray-resident and crash
+// always on) to %APPDATA%\UtilityCloset\utilitycloset.log
+// (the same file the Rust core panics log to, so one file
+// tells the whole story even when the app will not open), so
+// tray-resident and crash
 // failures can be diagnosed after the fact; Copy Log is on the
 // Log page. Uncaught Dart/Flutter errors and Rust panics write
 // a timestamped UtilityCloset-crash-<timestamp>.log (version,
@@ -41,6 +43,7 @@ import 'package:path/path.dart' as p;
 
 import 'diagnostics.dart';
 import 'rust_bridge.dart';
+import 'update_lock.dart';
 
 const String appVersion = '1.2.6';
 // Blacker blue theme (mockup 2026-12-21): OLED near-black
@@ -183,11 +186,25 @@ final CrashThrottle _crashThrottle = CrashThrottle();
 File _diagnosticsFile() {
   final appdata = Platform.environment['APPDATA'];
   if (appdata != null && appdata.isNotEmpty) {
-    return File(p.join(
-        appdata, 'UtilityCloset', 'utilitycloset-diagnostics.log'));
+    return File(
+        p.join(appdata, 'UtilityCloset', 'utilitycloset.log'));
   }
-  return File(
-      p.join(Directory.systemTemp.path, 'utilitycloset-diagnostics.log'));
+  return File(p.join(Directory.systemTemp.path, 'utilitycloset.log'));
+}
+
+/// One-time move of the old Dart-only log name onto the
+/// unified utilitycloset.log, so history is not orphaned.
+void _migrateDiagnosticsFile() {
+  try {
+    final current = _diagnosticsFile();
+    if (current.existsSync()) return;
+    final legacy = File(p.join(
+        current.parent.path, 'utilitycloset-diagnostics.log'));
+    if (legacy.existsSync()) {
+      current.parent.createSync(recursive: true);
+      legacy.renameSync(current.path);
+    }
+  } catch (_) {}
 }
 
 /// Real Downloads folder: the Rust core's
@@ -206,6 +223,7 @@ Directory _realDownloadsDir() {
 
 void _initDiagnostics() {
   try {
+    _migrateDiagnosticsFile();
     diag.init(_diagnosticsFile(), loggingEnabled: true);
     RustBridge.setCrashContext(_realDownloadsDir().path, diag.path);
   } catch (_) {}
@@ -307,6 +325,9 @@ void _mainInner(List<String> args) {
       '${Platform.operatingSystemVersion}, '
       'exe ${p.basename(Platform.resolvedExecutable)}, '
       'locale ${Platform.localeName}, '
+      'arch=${Platform.environment['PROCESSOR_ARCHITECTURE'] ?? 'unknown'} '
+      'hidden=$startMinimizedToTray '
+      'elevated=admin-manifest '
       '${Platform.numberOfProcessors} cpu(s), '
       '${startMinimizedToTray ? '--tray' : 'window'} launch');
   diag.flush();
@@ -529,6 +550,7 @@ class _ClosetHomeState extends State<ClosetHome>
   bool _hideShortcutArrows = false;
   Timer? _trayPoll;
   Timer? _watchTimer;
+  Timer? _heartbeatTimer;
   String _backupPath = '';
   String _log = '';
   // Diagnostics status line: always present in the sidebar.
@@ -540,6 +562,12 @@ class _ClosetHomeState extends State<ClosetHome>
   Timer? _deferTimer;
   int _updateFailures = 0;
   bool _updateChecking = false;
+  // Updater buttons lock from the first press (or the start of
+  // an automatic check/download) until a terminal state; the
+  // lock records progress and the terminal unlock reason.
+  final UpdaterButtonLock _updateLock = UpdaterButtonLock();
+  bool get _updaterLocked =>
+      _updateLock.locked || _updateChecking || _updateDownloading;
   bool _manualInstallPending = false;
   bool _windowVisible = true;
   bool _foregroundFullscreen = false;
@@ -605,6 +633,18 @@ class _ClosetHomeState extends State<ClosetHome>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Hourly heartbeat: a long tray-resident session with no
+    // transitions still proves the app is alive and names its
+    // state, so a silent stretch is not mistaken for a wedge.
+    _heartbeatTimer =
+        Timer.periodic(const Duration(hours: 1), (_) {
+      diag.log('heartbeat uptime_s='
+          '${DateTime.now().difference(_sessionStartedAt).inSeconds} '
+          'window_visible=$_windowVisible tray_all=$_trayAll '
+          'update_failures=$_updateFailures '
+          'update_checking=$_updateChecking');
+      diag.flush();
+    });
     _startup();
   }
 
@@ -614,6 +654,7 @@ class _ClosetHomeState extends State<ClosetHome>
     _sessionEnd('window-closing');
     _trayPoll?.cancel();
     _watchTimer?.cancel();
+    _heartbeatTimer?.cancel();
     _updateTimer?.cancel();
     _deferTimer?.cancel();
     super.dispose();
@@ -886,9 +927,41 @@ class _ClosetHomeState extends State<ClosetHome>
     if (mounted) setState(() => _updateStatus = msg);
   }
 
+  // Take the updater-button lock before any async work starts,
+  // so the buttons disable in the same frame as the press and a
+  // double-click lands on a disabled button (and, belt and
+  // braces, on this guard). False means already in flight.
+  bool _lockUpdater(String action, String progress) {
+    if (!_updateLock.tryLock(action, progress)) {
+      diag.log('updater press deduped: $action while '
+          '${_updateLock.action} in progress');
+      return false;
+    }
+    diag.log('updater buttons locked: $action');
+    if (mounted) setState(() {});
+    return true;
+  }
+
+  void _advanceUpdater(String progress) {
+    _updateLock.advance(progress);
+    if (mounted) setState(() {});
+  }
+
+  // Terminal state: buttons come back and the reason is shown
+  // in the status line and logged.
+  void _unlockUpdater(String reason) {
+    if (_updateLock.unlock(reason)) {
+      diag.log('updater buttons unlocked: $reason');
+      if (mounted) setState(() {});
+      // A periodic timer that fired while locked was deduped
+      // without rescheduling; restart the cadence here.
+      _scheduleNextCheck();
+    }
+  }
+
   void _scheduleNextCheck() {
     _updateTimer?.cancel();
-    if (_updateDownloading) return;
+    if (_updateDownloading || _updateLock.locked) return;
     _updateTimer = Timer(
         updateCheckDelay(_updateFailures, _rng.nextDouble()),
         () => _checkUpdates(silent: true));
@@ -927,14 +1000,18 @@ class _ClosetHomeState extends State<ClosetHome>
 
   Future<void> _checkUpdates(
       {bool silent = false, String trigger = 'periodic'}) async {
-    if (_updateChecking || _updateDownloading) {
-      diag.log('update check skipped ($trigger): '
-          '${_updateDownloading ? 'download in progress' : 'check already running'}');
+    if (_updaterLocked) {
+      diag.log('update check deduped ($trigger): '
+          '${_updateDownloading ? 'download in progress' : _updateChecking ? 'check already running' : '${_updateLock.action} in progress'}');
       return;
     }
     final checkSw = Stopwatch()..start();
     final checkTrigger = silent ? trigger : 'manual';
     final manual = !silent;
+    if (!_lockUpdater(
+        manual ? 'check' : 'auto-check', 'Checking for updates…')) {
+      return;
+    }
     _updateChecking = true;
     _lastCheckAt = DateTime.now();
     if (manual) {
@@ -957,8 +1034,12 @@ class _ClosetHomeState extends State<ClosetHome>
             '${checkSw.elapsedMilliseconds} ms): v${r['version']} '
             '${r['patch'] == true ? 'patched build' : 'newer version'}, '
             'asset ${r['asset_name']} ${r['asset_size']} bytes, '
-            'fingerprint=${fingerprintShort((r['fingerprint'] ?? '').toString())}');
+            'fingerprint=${fingerprintShort((r['fingerprint'] ?? '').toString())} '
+            'catalog_age_s=${r['catalog_age_s'] ?? 'unknown'} '
+            'last_success_epoch=${r['last_success_epoch'] ?? 0} '
+            'not_modified=${r['not_modified'] ?? false}');
         _diag('Auto-update: v${r['version']} found · ${_clock(DateTime.now())}');
+        _advanceUpdater('Update v${r['version']} found — preparing install…');
         if (manual) _manualInstallPending = true;
         // A periodic check must not lose a manual install that
         // was deferred by busy work.
@@ -973,6 +1054,7 @@ class _ClosetHomeState extends State<ClosetHome>
         // new fingerprint, so it is never blocked by this.
         _updateFailures = 0;
         setState(() => _updateInfo = null);
+        _unlockUpdater('update paused after failed installs');
         final untilEpoch = (r['failed_blocked_until'] as num?)?.toInt() ?? 0;
         final until = untilEpoch > 0
             ? DateTime.fromMillisecondsSinceEpoch(untilEpoch * 1000)
@@ -992,6 +1074,9 @@ class _ClosetHomeState extends State<ClosetHome>
       } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
         _updateFailures = 0;
         setState(() => _updateInfo = null);
+        _unlockUpdater(r['status'] == 'older'
+            ? 'latest release is older, no downgrade'
+            : 'up to date');
         if (r['status'] == 'older') {
           _diag(
               'Auto-update: on · latest v${r['latest_version']} is older, no downgrade');
@@ -1003,21 +1088,28 @@ class _ClosetHomeState extends State<ClosetHome>
           diag.log('update check ($checkTrigger, '
               '${checkSw.elapsedMilliseconds} ms): up to date '
               'v$appVersion '
-              'fingerprint=${fingerprintShort((r['fingerprint'] ?? '').toString())}');
+              'fingerprint=${fingerprintShort((r['fingerprint'] ?? '').toString())} '
+              'catalog_age_s=${r['catalog_age_s'] ?? 'unknown'} '
+              'last_success_epoch=${r['last_success_epoch'] ?? 0} '
+              'not_modified=${r['not_modified'] ?? false}');
         }
       } else {
         _updateFailures++;
         final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
+        _unlockUpdater('check failed, retry in ~$retry min');
         _diag('Auto-update: check failed · retry in ~$retry min');
         diag.log('update check ($checkTrigger, '
             '${checkSw.elapsedMilliseconds} ms): failed '
-            'error=${r['error'] ?? r['status']}');
+            'error=${r['error'] ?? r['status']} '
+            'catalog_age_s=${r['catalog_age_s'] ?? 'unknown'} '
+            'last_success_epoch=${r['last_success_epoch'] ?? 0}');
         _logLine(
             "Update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms; couldn't reach GitHub); retrying in ~$retry min with backoff.");
       }
     } catch (e) {
       _updateFailures++;
       final retry = updateCheckDelay(_updateFailures, 0.5).inMinutes;
+      _unlockUpdater('check failed, retry in ~$retry min');
       _diag('Auto-update: check failed · retry in ~$retry min');
       _logLine('ERROR: update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $e');
     } finally {
@@ -1033,6 +1125,7 @@ class _ClosetHomeState extends State<ClosetHome>
       _lastDeferReason = reason;
       _logLine('Update v$version restart deferred: $reason.');
     }
+    _advanceUpdater('Update v$version deferred — $reason');
     _diag('Auto-update: v$version deferred — $reason');
     _deferTimer?.cancel();
     _deferTimer = Timer(
@@ -1044,7 +1137,11 @@ class _ClosetHomeState extends State<ClosetHome>
   // in _downloadAndInstallUpdate, so the installer can download,
   // verify and stage while they apply.
   Future<void> _maybeInstall({bool manual = false}) async {
-    if (_updateInfo == null || _updateDownloading) return;
+    if (_updateDownloading) return;
+    if (_updateInfo == null) {
+      _unlockUpdater('no update to install');
+      return;
+    }
     if (_busy || _capturing) {
       _deferInstall('another operation is running',
           const Duration(minutes: 1),
@@ -1076,6 +1173,11 @@ class _ClosetHomeState extends State<ClosetHome>
   // fake it).
   Future<void> _runFallbackInstaller() async {
     if (_updateFallbackInstaller.isEmpty) return;
+    if (_updaterLocked) {
+      diag.log('manual installer deduped: ${_updateLock.action} in progress');
+      return;
+    }
+    if (!_lockUpdater('manual-install', 'Launching installer…')) return;
     try {
       await _flushStateBeforeRestart();
       final info = _updateInfo ?? const {};
@@ -1097,6 +1199,7 @@ class _ClosetHomeState extends State<ClosetHome>
       }
       throw StateError('Installer launch failed');
     } catch (e) {
+      _unlockUpdater('manual installer failed');
       _logLine('ERROR: manual installer failed: $e');
       _diag(
           'Could not launch the installer — run $_updateFallbackInstaller yourself, or use the releases page.');
@@ -1122,12 +1225,22 @@ class _ClosetHomeState extends State<ClosetHome>
   Future<void> _downloadAndInstallUpdate(
       {Map<String, dynamic>? explicitInfo, bool auto = true}) async {
     final info = explicitInfo ?? _updateInfo;
-    if (info == null || _updateDownloading) return;
+    if (_updateDownloading) {
+      diag.log('update download deduped: download in progress');
+      return;
+    }
+    if (info == null) {
+      _unlockUpdater('no update to install');
+      return;
+    }
     final url = (info['asset_url'] ?? '').toString();
     final name = (info['asset_name'] ?? '').toString();
     final version = (info['version'] ?? '').toString();
     final fingerprint = (info['fingerprint'] ?? '').toString();
-    if (url.isEmpty || name.isEmpty) return;
+    if (url.isEmpty || name.isEmpty) {
+      _unlockUpdater('update has no installer file');
+      return;
+    }
     if (_busy || _capturing) {
       setState(() => _updateInfo = info);
       if (!auto) _manualInstallPending = true;
@@ -1144,7 +1257,13 @@ class _ClosetHomeState extends State<ClosetHome>
       _diag('Auto-update: unexpected file "$name" — refused, see Log');
       setState(() => _updateFallbackPage =
           'https://github.com/shawnrodis/UtilityCloset/releases/latest');
+      _unlockUpdater('unexpected update file name refused');
       return;
+    }
+    if (!_updateLock.locked) {
+      _lockUpdater('download', 'Downloading update…');
+    } else {
+      _advanceUpdater('Downloading update…');
     }
     _setProgress('Update: downloading…', 0);
     setState(() {
@@ -1200,6 +1319,7 @@ class _ClosetHomeState extends State<ClosetHome>
               if (pct != lastPct) {
                 lastPct = pct;
                 setState(() => _updateProgress = got / total);
+                _updateLock.advance('Downloading update… $pct%');
                 _setProgress('Update: downloading… $pct%', got / total);
               }
             }
@@ -1215,6 +1335,7 @@ class _ClosetHomeState extends State<ClosetHome>
       // core). A redirect/error page or a truncated/tampered
       // file must never be run as an installer, and must never
       // exit the app.
+      _advanceUpdater('Verifying download…');
       _setProgress('Update: verifying download…', 0.95);
       final verified = await RustBridge.verifyDownload(
         dest.path,
@@ -1264,6 +1385,7 @@ class _ClosetHomeState extends State<ClosetHome>
       if (recorded['ok'] != true) {
         throw StateError('Could not record pending update');
       }
+      _advanceUpdater('Installing v$version silently, will relaunch…');
       _diag('Auto-update: installing v$version silently, will relaunch…');
       _setProgress('Update: installing silently, will relaunch…', 1);
       _logLine(
@@ -1307,6 +1429,7 @@ class _ClosetHomeState extends State<ClosetHome>
                     'https://github.com/shawnrodis/UtilityCloset/releases/latest')
                 .toString();
       });
+      _unlockUpdater('update v$version failed');
       _diag(auto
           ? 'Auto-update: v$version failed · retry in ~$retry min · see Log'
           : 'Update failed — see Log; manual installer below');
@@ -1332,6 +1455,11 @@ class _ClosetHomeState extends State<ClosetHome>
   }
 
   Future<void> _reinstallPatch() async {
+    if (_updaterLocked) {
+      diag.log('reinstall deduped: ${_updateLock.action} in progress');
+      return;
+    }
+    if (!_lockUpdater('reinstall', 'Preparing reinstall…')) return;
     _logLine('Reinstall / patch requested (manual).');
     _diag('Auto-update: preparing reinstall…');
     try {
@@ -1344,6 +1472,7 @@ class _ClosetHomeState extends State<ClosetHome>
         },
       ).timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) {
+        _unlockUpdater('reinstall failed: HTTP ${resp.statusCode}');
         _diag('Could not prepare reinstall (HTTP ${resp.statusCode}).');
         return;
       }
@@ -1351,10 +1480,12 @@ class _ClosetHomeState extends State<ClosetHome>
       final tag =
           ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
       if (tag.isEmpty) {
+        _unlockUpdater('reinstall failed: no releases found');
         _diag('Could not prepare reinstall (no releases found).');
         return;
       }
       if (_versionNewer(appVersion, tag)) {
+        _unlockUpdater('latest release is older, no downgrade');
         _diag(
             'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
         return;
@@ -1367,6 +1498,7 @@ class _ClosetHomeState extends State<ClosetHome>
       final assetUrl =
           asset == null ? '' : (asset['browser_download_url'] as String?) ?? '';
       if (asset == null || assetUrl.isEmpty) {
+        _unlockUpdater('reinstall failed: installer file not found');
         _diag('Reinstall file not found on the releases page.');
         return;
       }
@@ -1393,6 +1525,7 @@ class _ClosetHomeState extends State<ClosetHome>
       // Manual: bypasses the fullscreen gate.
       await _downloadAndInstallUpdate(explicitInfo: info, auto: false);
     } catch (e) {
+      _unlockUpdater('reinstall failed');
       _logLine('ERROR: could not prepare reinstall: $e');
       _diag('Could not prepare reinstall — see Log.');
     }
@@ -2851,7 +2984,7 @@ class _ClosetHomeState extends State<ClosetHome>
                 _logLine('Log copied to clipboard: newest '
                     '${copy.copiedLines} of ${copy.totalLines} lines, '
                     '${copy.text.length} chars, $readback. '
-                    'Persistent log: utilitycloset-diagnostics.log '
+                    'Persistent log: utilitycloset.log '
                     'in %APPDATA%\\UtilityCloset.');
               } catch (e) {
                 _logLine('ERROR: Copy Log failed: $e');
@@ -3034,18 +3167,23 @@ class _ClosetHomeState extends State<ClosetHome>
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: FilledButton(
-                        onPressed: _updateDownloading
+                        onPressed: _updaterLocked
                             ? null
                             : () => _checkUpdates(silent: false),
-                        child: const Text('Check for updates')),
+                        child: Text(_updaterLocked &&
+                                _updateLock.action == 'check'
+                            ? 'Working…'
+                            : 'Check for updates')),
                   ),
                   const SizedBox(height: 4),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
-                        onPressed:
-                            _updateDownloading ? null : _reinstallPatch,
-                        child: const Text('Reinstall / patch')),
+                        onPressed: _updaterLocked ? null : _reinstallPatch,
+                        child: Text(_updaterLocked &&
+                                _updateLock.action == 'reinstall'
+                            ? 'Working…'
+                            : 'Reinstall / patch')),
                   ),
                   const Padding(
                     padding: EdgeInsets.fromLTRB(12, 4, 12, 0),
@@ -3053,11 +3191,25 @@ class _ClosetHomeState extends State<ClosetHome>
                         'Reinstall downloads the latest release and installs it over this copy — use it to repair a broken install.',
                         style: TextStyle(fontSize: 11)),
                   ),
-                  if (_updateDownloading)
+                  if (_updaterLocked)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-                      child: Text(
-                          'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%'),
+                      child: Row(children: [
+                        const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                            child: Text(
+                                _updateLock.progress.isNotEmpty
+                                    ? _updateLock.progress
+                                    : _updateDownloading
+                                        ? 'Downloading… ${(_updateProgress * 100).toStringAsFixed(0)}%'
+                                        : 'Checking for updates…',
+                                style: const TextStyle(fontSize: 11))),
+                      ]),
                     ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
@@ -3071,7 +3223,9 @@ class _ClosetHomeState extends State<ClosetHome>
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       child: ElevatedButton(
-                          onPressed: _runFallbackInstaller,
+                          onPressed: _updaterLocked
+                              ? null
+                              : _runFallbackInstaller,
                           child: const Text('Run installer manually')),
                     ),
                   if (_updateFallbackPage.isNotEmpty)
@@ -3192,9 +3346,13 @@ class _ClosetHomeState extends State<ClosetHome>
                         ]),
                       ),
                     ),
-                  if (_busy || _updateDownloading) ...[
+                  if (_busy || _updaterLocked) ...[
                     LinearProgressIndicator(
-                        value: _updateDownloading ? _updateProgress : _progressValue),
+                        value: _updateDownloading
+                            ? _updateProgress
+                            : _updaterLocked && !_busy
+                                ? null
+                                : _progressValue),
                     if (_progressLabel != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),

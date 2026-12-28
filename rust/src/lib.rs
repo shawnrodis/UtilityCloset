@@ -282,6 +282,24 @@ fn visible_cmd(program: &str) -> LoggedCommand {
 /// way to pull logs from inside a crashing app. Panics also
 /// write a timestamped crash report to Downloads (see
 /// write_crash_report); this file is its pre-registration tail.
+/// Hard bound for utilitycloset.log: 1 MiB, one backup.
+/// The Dart diagnostics log (same file) trims in place to
+/// the same cap; this rotation covers the Rust writers
+/// (panics, contained failures) that append directly.
+const DISK_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+fn rotate_disk_log_at(path: &std::path::Path, max_bytes: u64) {
+    if std::fs::metadata(path)
+        .map(|m| m.len() >= max_bytes).unwrap_or(false) {
+        // Delete the old backup first: renaming over an
+        // existing backup fails on Windows, which would
+        // leave the log growing unbounded.
+        let backup = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(path, &backup);
+    }
+}
+
 fn disk_log(msg: &str) {
     let Ok(appdata) = std::env::var("APPDATA") else { return };
     let dir = PathBuf::from(appdata).join("UtilityCloset");
@@ -290,8 +308,10 @@ fn disk_log(msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs()).unwrap_or(0);
     use std::io::Write;
+    let path = dir.join("utilitycloset.log");
+    rotate_disk_log_at(&path, DISK_LOG_MAX_BYTES);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
-        .open(dir.join("utilitycloset.log")) {
+        .open(path) {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
 }
@@ -4423,12 +4443,41 @@ fn rollback_backup_path() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("UtilityCloset-rollback"))
 }
 
+/// Cached release catalog (ETag + release JSON + when it was
+/// fetched / last answered), beside update-state.json.
+/// Conditional requests (304) cost no GitHub rate limit, and
+/// a failed check leaves the cache untouched so catalog age
+/// and last success stay honest in the log.
+fn catalog_cache_path() -> PathBuf {
+    update_state_path().with_file_name("catalog-cache.json")
+}
+
+fn read_catalog_cache() -> Option<serde_json::Value> {
+    serde_json::from_str(
+        &std::fs::read_to_string(catalog_cache_path()).ok()?).ok()
+}
+
+fn catalog_age_secs(cache: &Option<serde_json::Value>) -> Option<i64> {
+    let fetched = cache.as_ref()?["fetched_epoch"].as_i64()?;
+    if fetched <= 0 { return None; }
+    Some((now_epoch() - fetched).max(0))
+}
+
+fn catalog_last_success(cache: &Option<serde_json::Value>) -> i64 {
+    cache.as_ref()
+        .and_then(|c| c["last_success_epoch"].as_i64())
+        .unwrap_or(0)
+}
+
 fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value {
     // Check failure, with the error code/reason for the log:
     // "couldn't reach GitHub" alone cannot tell a 403 rate
     // limit from a DNS failure from a TLS error.
+    let cache = read_catalog_cache();
     let failed_with = |error: String| serde_json::json!({
-        "available": false, "status": "check_failed", "error": error
+        "available": false, "status": "check_failed", "error": error,
+        "catalog_age_s": catalog_age_secs(&cache),
+        "last_success_epoch": catalog_last_success(&cache),
     });
     // One client for the life of the process: periodic checks
     // reuse the TLS session instead of rebuilding it every time.
@@ -4444,21 +4493,91 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         Some(c) => c,
         None => return failed_with("http client build failed".into()),
     };
-    let v: serde_json::Value = match client
+    let mut req = client
         .get(format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest"))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-    {
-        Ok(r) if r.status().is_success() => match r.json() {
-            Ok(v) => v,
-            Err(e) => return failed_with(format!("bad release JSON: {e}")),
-        },
-        Ok(r) => return failed_with(format!("GitHub HTTP {}", r.status().as_u16())),
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = cache.as_ref()
+        .and_then(|c| c["etag"].as_str())
+        .filter(|e| !e.is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let mut not_modified = false;
+    let v: serde_json::Value = match req.send() {
+        Ok(r) if r.status().as_u16() == 304 => {
+            // Catalog confirmed current just now: refresh its
+            // age, keep the ETag, reuse the cached release.
+            not_modified = true;
+            match cache.as_ref()
+                .and_then(|c| c.get("release").cloned()) {
+                Some(release) => {
+                    let mut updated = cache.clone().unwrap();
+                    updated["fetched_epoch"] =
+                        serde_json::json!(now_epoch());
+                    updated["last_success_epoch"] =
+                        serde_json::json!(now_epoch());
+                    let _ = std::fs::write(catalog_cache_path(),
+                                           updated.to_string());
+                    release
+                }
+                None => return failed_with(
+                    "GitHub HTTP 304 without cache \
+                     catalog_state=unknown".into()),
+            }
+        }
+        Ok(r) if r.status().is_success() => {
+            let etag = r.headers().get(reqwest::header::ETAG)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default().to_string();
+            match r.json::<serde_json::Value>() {
+                Ok(v) => {
+                    let now = now_epoch();
+                    let _ = std::fs::create_dir_all(
+                        catalog_cache_path().parent()
+                            .unwrap_or(std::path::Path::new(".")));
+                    let _ = std::fs::write(catalog_cache_path(),
+                        serde_json::json!({
+                            "etag": etag,
+                            "fetched_epoch": now,
+                            "last_success_epoch": now,
+                            "release": v,
+                        }).to_string());
+                    v
+                }
+                Err(e) => return failed_with(
+                    format!("bad release JSON: {e}")),
+            }
+        }
+        Ok(r) => {
+            // No Retry-After / X-RateLimit-Reset means the
+            // reset is unknown (a bare 403 may not even be a
+            // rate limit): say so instead of implying a wait.
+            let reset = r.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|s| format!("{s}s"))
+                .or_else(|| r.headers().get("x-ratelimit-reset")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .map(|epoch| format!(
+                        "{}s", (epoch - now_epoch()).max(0))))
+                .unwrap_or_else(|| "unknown".into());
+            return failed_with(format!(
+                "GitHub HTTP {} catalog_state=unknown \
+                 rate_limit_reset={reset}",
+                r.status().as_u16()));
+        }
         Err(e) => return failed_with(format!(
-            "network error{}: {e}",
+            "network error{}: {e} catalog_state=unknown",
             e.status().map(|s| format!(" HTTP {}", s.as_u16()))
                 .unwrap_or_default())),
     };
+    if v["draft"].as_bool().unwrap_or(false)
+        || v["prerelease"].as_bool().unwrap_or(false) {
+        return failed_with(format!(
+            "release {} is draft/prerelease, refused",
+            v["tag_name"].as_str().unwrap_or("?")));
+    }
     let tag = v["tag_name"].as_str().unwrap_or("").to_string();
     if tag.is_empty() {
         return failed_with("release has no tag".into());
@@ -4529,6 +4648,11 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         "last_result": state.last_result,
         "failed_count": state.failed_count,
         "failed_blocked_until": state.failed_blocked_until,
+        "catalog_age_s": if not_modified { Some(0) }
+            else { catalog_age_secs(&read_catalog_cache()) },
+        "last_success_epoch":
+            catalog_last_success(&read_catalog_cache()),
+        "not_modified": not_modified,
     })
 }
 
@@ -6847,6 +6971,25 @@ mod tests {
         // Watcher is lazy at process start: no tray readback.
         let v = watch_tray_json();
         assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn disk_log_rotation_deletes_old_backup_first() {
+        let dir = std::env::temp_dir()
+            .join(format!("uc-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("utilitycloset.log");
+        let backup = dir.join("utilitycloset.log.1");
+        std::fs::write(&log, b"small").unwrap();
+        rotate_disk_log_at(&log, 1024);
+        assert!(log.exists() && !backup.exists());
+        std::fs::write(&backup, b"previous").unwrap();
+        std::fs::write(&log, vec![b'x'; 1024]).unwrap();
+        rotate_disk_log_at(&log, 1024);
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(&backup).unwrap().len(), 1024);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
