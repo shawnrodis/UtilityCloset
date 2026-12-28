@@ -60,7 +60,11 @@ Reinstall / patch now lock (disabled, with progress) from the
 first press or the start of an automatic check/download until
 a terminal state — up to date, paused, failed, or installing —
 so a double-click cannot retrigger them, and the unlock reason
-is shown and logged. Same v1.2.6, rebuilt in place.
+is shown and logged. Screen enters, sidebar button hits,
+and action outcomes (with the screen they ran on) are logged
+throttled and redacted, and a navigation table mismatch
+warns instead of silently showing the wrong page. Same
+v1.2.6, rebuilt in place.
 
 Patched 2026-12-28: Copy Log now copies the newest ~24,000
 characters of whole, sanitized log lines with a header saying

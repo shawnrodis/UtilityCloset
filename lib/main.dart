@@ -43,6 +43,7 @@ import 'package:path/path.dart' as p;
 
 import 'diagnostics.dart';
 import 'rust_bridge.dart';
+import 'nav_log.dart';
 import 'update_lock.dart';
 
 const String appVersion = '1.2.6';
@@ -533,6 +534,8 @@ class ClosetHome extends StatefulWidget {
 class _ClosetHomeState extends State<ClosetHome>
     with WidgetsBindingObserver {
   Nav _nav = Nav.overview;
+  String _lastNavLogKey = '';
+  int _lastNavLogMs = 0;
   List<DriveRowData> _drives = [];
   List<String> _printerRows = [''];
   int _printerVersion = 0;
@@ -664,6 +667,54 @@ class _ClosetHomeState extends State<ClosetHome>
     final n = DateTime.now();
     String p(int v) => v.toString().padLeft(2, '0');
     return '${p(n.hour)}:${p(n.minute)}:${p(n.second)}';
+  }
+
+  // Navigation/action outcome logging: screen enter, button
+  // hit, and tab/content mismatch warnings, throttled so a
+  // double-tap or capture sweep cannot flood the log. Lines go
+  // through diag.log, which redacts paths/hosts and throttles
+  // identical repeats again.
+  void _navActionLog(String key, String line) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!shouldLogNavAction(
+        lastKey: _lastNavLogKey,
+        lastMs: _lastNavLogMs,
+        key: key,
+        nowMs: nowMs)) {
+      return;
+    }
+    _lastNavLogKey = key;
+    _lastNavLogMs = nowMs;
+    diag.log(line);
+  }
+
+  void _selectNav(int index, String source) {
+    final warning = navMismatchWarning(
+        selectedIndex: index,
+        navCount: Nav.values.length,
+        labelCount: navLabels.length,
+        iconCount: navIcons.length);
+    if (warning != null) {
+      diag.log('WARNING: $warning (source=$source)');
+      return;
+    }
+    final from = navLabels[Nav.values.indexOf(_nav)];
+    final to = navLabels[index];
+    _navActionLog('nav:$to', 'nav enter: $from -> $to (source=$source)');
+    setState(() => _nav = Nav.values[index]);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final shown = Nav.values.indexOf(_nav);
+      if (shown != index) {
+        diag.log('WARNING: nav mismatch: selected $to but '
+            '${navLabels[shown]} is showing (source=$source)');
+      }
+    });
+  }
+
+  void _buttonHit(String name) {
+    _navActionLog('button:$name',
+        'button hit: $name (screen=${navLabels[Nav.values.indexOf(_nav)]})');
   }
 
   void _logLine(String msg) => _logLines([msg]);
@@ -1594,7 +1645,7 @@ class _ClosetHomeState extends State<ClosetHome>
       }
 
       for (final nav in Nav.values) {
-        setState(() => _nav = nav);
+        _selectNav(Nav.values.indexOf(nav), 'capture-all');
         await settle();
         var shots = 0;
         if (_contentScroll.hasClients) {
@@ -1639,7 +1690,7 @@ class _ClosetHomeState extends State<ClosetHome>
       if (mounted) setState(() => _shotStatus = 'Screenshot failed: $e');
     } finally {
       if (mounted) {
-        setState(() => _nav = originalNav);
+        _selectNav(Nav.values.indexOf(originalNav), 'capture-restore');
         await WidgetsBinding.instance.endOfFrame;
         if (mounted && _contentScroll.hasClients) {
           final max = _contentScroll.position.maxScrollExtent;
@@ -1656,11 +1707,13 @@ class _ClosetHomeState extends State<ClosetHome>
   Future<void> _runBusy(Future<void> Function() fn,
       {String? label, String? done}) async {
     if (_busy) {
-      diag.log('action skipped (busy): ${label ?? 'operation'}');
+      diag.log('action skipped (busy): ${label ?? 'operation'} '
+          '(screen=${navLabels[Nav.values.indexOf(_nav)]})');
       return;
     }
     final actionSw = Stopwatch()..start();
-    diag.log('action start: ${label ?? 'operation'}');
+    diag.log('action start: ${label ?? 'operation'} '
+        '(screen=${navLabels[Nav.values.indexOf(_nav)]})');
     _suppressDone = false;
     setState(() {
       _busy = true;
@@ -1676,7 +1729,8 @@ class _ClosetHomeState extends State<ClosetHome>
       errorStack = st;
     }
     diag.log('action ${error == null ? 'ok' : 'failed'}: '
-        '${label ?? 'operation'} in ${actionSw.elapsedMilliseconds} ms'
+        '${label ?? 'operation'} in ${actionSw.elapsedMilliseconds} ms '
+        '(screen=${navLabels[Nav.values.indexOf(_nav)]})'
         '${error == null ? '' : ' ($error)'}');
     diag.flush();
     // Handled action failures are logged above, not crash
@@ -3156,8 +3210,7 @@ class _ClosetHomeState extends State<ClosetHome>
                         selectedColor: Colors.white,
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10)),
-                        onTap: () =>
-                            setState(() => _nav = Nav.values[i]),
+                        onTap: () => _selectNav(i, 'sidebar'),
                       ),
                     );
                   }),
@@ -3169,7 +3222,10 @@ class _ClosetHomeState extends State<ClosetHome>
                     child: FilledButton(
                         onPressed: _updaterLocked
                             ? null
-                            : () => _checkUpdates(silent: false),
+                            : () {
+                                _buttonHit('Check for updates');
+                                _checkUpdates(silent: false);
+                              },
                         child: Text(_updaterLocked &&
                                 _updateLock.action == 'check'
                             ? 'Working…'
@@ -3179,7 +3235,12 @@ class _ClosetHomeState extends State<ClosetHome>
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
-                        onPressed: _updaterLocked ? null : _reinstallPatch,
+                        onPressed: _updaterLocked
+                            ? null
+                            : () {
+                                _buttonHit('Reinstall / patch');
+                                _reinstallPatch();
+                              },
                         child: Text(_updaterLocked &&
                                 _updateLock.action == 'reinstall'
                             ? 'Working…'
@@ -3225,14 +3286,20 @@ class _ClosetHomeState extends State<ClosetHome>
                       child: ElevatedButton(
                           onPressed: _updaterLocked
                               ? null
-                              : _runFallbackInstaller,
+                              : () {
+                                  _buttonHit('Run installer manually');
+                                  _runFallbackInstaller();
+                                },
                           child: const Text('Run installer manually')),
                     ),
                   if (_updateFallbackPage.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                       child: ElevatedButton(
-                          onPressed: _openReleasesPage,
+                          onPressed: () {
+                            _buttonHit('Open releases page');
+                            _openReleasesPage();
+                          },
                           child: const Text('Open releases page')),
                     ),
                   const SizedBox(height: 6),
@@ -3240,7 +3307,11 @@ class _ClosetHomeState extends State<ClosetHome>
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
-                        onPressed: _showAbout, child: const Text('About')),
+                        onPressed: () {
+                          _buttonHit('About');
+                          _showAbout();
+                        },
+                        child: const Text('About')),
                   ),
                   const SizedBox(height: 6),
                   Padding(
@@ -3248,14 +3319,20 @@ class _ClosetHomeState extends State<ClosetHome>
                     child: ElevatedButton(
                         onPressed: (_capturing || _busy)
                             ? null
-                            : _captureAllSections,
+                            : () {
+                                _buttonHit('Capture all sections');
+                                _captureAllSections();
+                              },
                         child: const Text('Capture all sections')),
                   ),
                   const SizedBox(height: 6),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ElevatedButton(
-                        onPressed: _openScreenshotFolder,
+                        onPressed: () {
+                          _buttonHit('Open folder');
+                          _openScreenshotFolder();
+                        },
                         child: const Text('Open folder')),
                   ),
                   const Padding(
