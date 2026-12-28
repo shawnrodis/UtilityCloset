@@ -258,8 +258,8 @@ class RustBridge {
   /// startup counts as the unproven first launch of a landed
   /// update. The Rust core reconciles once per process: counts
   /// the first-launch attempt, counts a failed install, or — on
-  /// a second start with no proof — spawns the rollback helper
-  /// itself and reports action=rollback/spawned so main() exits.
+  /// a second start with no proof — spawns the native rollback
+  /// helper (a temp copy of the app, no batch file) itself and reports action=rollback/spawned so main() exits.
   static Map<String, dynamic> reconcileUpdateSync(String currentVersion,
           {required bool relaunchTray}) =>
       _decode(_call(
@@ -327,6 +327,33 @@ class RustBridge {
       }
     } catch (_) {}
   }
+
+  /// GPU name + driver via a hidden (CREATE_NO_WINDOW)
+  /// PowerShell spawn in the Rust core. Dart cannot request
+  /// CREATE_NO_WINDOW, so a Dart-side powershell.exe spawn can
+  /// flash a console; the core spawn cannot. Returns
+  /// {ok, lines, exit_code, pid, mode}.
+  static Future<Map<String, dynamic>> gpuInfo() =>
+      _isoNoArg('uc_gpu_info');
+
+  /// Real Downloads folder via SHGetKnownFolderPath in the
+  /// Rust core — no reg.exe spawn. Synchronous: called from
+  /// main() before runApp. Throws if the core is missing;
+  /// callers fall back to the environment-based resolution.
+  static String downloadsDirSync() {
+    final r = _decode(_call('uc_downloads_dir', ''));
+    return (r['path'] ?? '').toString();
+  }
+
+  /// Synchronous on purpose: this process was relaunched from a
+  /// temp copy as the native update/rollback helper
+  /// (--update-helper <config.json>). The Rust core waits for
+  /// the app process to exit, backs up / installs / proves /
+  /// rolls back / relaunches, and returns the outcome. No
+  /// batch file is involved and no console is created.
+  static Map<String, dynamic> runUpdateHelperSync(String configPath) =>
+      _decode(_call(
+          'uc_run_update_helper', jsonEncode({'config_path': configPath})));
 
   static String version() => _callNoArg('uc_version');
 }

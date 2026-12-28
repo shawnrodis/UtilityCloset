@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   sendLogTests();
+  copyLogTests();
   fingerprintTests();
   group('trimLogToCap', () {
     test('content under the cap is unchanged', () {
@@ -236,6 +237,56 @@ void fingerprintTests() {
               'UtilityCloset-Setup-v1.2.6.exe|123|2026-12-27T00:00:00Z|sha256:abcdef0123456789'),
           'UtilityCloset-Setup-v1.2.6.exe@2026-12-27T00:00:00Z digest=abcdef012345');
       expect(fingerprintShort(''), 'none recorded');
+    });
+  });
+}
+
+void copyLogTests() {
+  group('buildCopyLog', () {
+    final now = DateTime(2026, 12, 28, 11, 5, 6);
+
+    test('header plus newest whole lines within ~24k chars', () {
+      final log = List.generate(
+              2000, (i) => '2026-12-28 event number $i with some detail text')
+          .join('\n');
+      final copy = buildCopyLog(log, now: now);
+      expect(copy.text.length, lessThanOrEqualTo(copyLogMaxChars));
+      expect(copy.totalLines, 2000);
+      expect(copy.copiedLines, lessThan(2000));
+      expect(
+          copy.text,
+          startsWith('Utility Closet diagnostics (copied '
+              '2026-12-28T11:05:06.000, newest ${copy.copiedLines} '
+              'of 2000 lines)\n'));
+      expect(copy.text, contains('event number 1999'));
+      expect(copy.text, isNot(contains('event number 0 ')));
+      // Whole lines only: every line after the header is a
+      // complete original line.
+      for (final line in copy.text.split('\n').skip(1)) {
+        expect(line, matches(RegExp(r'^2026-12-28 event number \d+ with some detail text$')));
+      }
+    });
+
+    test('short log is copied whole and sanitized', () {
+      final copy = buildCopyLog(
+          r'failed C:\Users\someone\Docs\a.pdf token=abc123 from 192.168.1.50',
+          now: now);
+      expect(copy.copiedLines, 1);
+      expect(copy.totalLines, 1);
+      expect(copy.text, contains('newest 1 of 1 lines'));
+      expect(copy.text, isNot(contains('someone')));
+      expect(copy.text, isNot(contains('abc123')));
+      expect(copy.text, isNot(contains('192.168')));
+      expect(copy.text, contains('a.pdf'));
+    });
+
+    test('empty log and one enormous line', () {
+      final empty = buildCopyLog('', now: now);
+      expect(empty.copiedLines, 0);
+      expect(empty.text, contains('(log is empty)'));
+      final huge = buildCopyLog('x' * 100000, now: now);
+      expect(huge.text.length, lessThanOrEqualTo(copyLogMaxChars));
+      expect(huge.copiedLines, 1);
     });
   });
 }

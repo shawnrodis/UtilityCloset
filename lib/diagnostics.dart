@@ -133,37 +133,20 @@ String redactSensitive(String text, {Map<String, String>? env}) {
   return out;
 }
 
-/// The real Downloads folder. Windows: the Known Folder recorded
-/// under User Shell Folders (often redirected, e.g. D:\Downloads
-/// or OneDrive — USERPROFILE\Downloads can be the wrong place).
-/// Mac/Linux: ~/Downloads. Falls back to the temp folder only
-/// when no home is known. Never throws.
+/// Fallback Downloads folder from the environment only — no
+/// process spawn. The primary resolution is the Rust core's
+/// SHGetKnownFolderPath(FOLDERID_Downloads) via
+/// RustBridge.downloadsDirSync (see main.dart), which honours a
+/// redirected Downloads folder without launching reg.exe from
+/// Dart (a Dart spawn cannot request CREATE_NO_WINDOW, so a
+/// console tool launched that way can flash a window). This
+/// fallback covers a missing Rust core. Never throws.
 Directory resolveDownloadsDir() {
   try {
-    if (Platform.isWindows) {
-      try {
-        final r = Process.runSync('reg', [
-          'query',
-          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
-          '/v',
-          '{374DE290-123F-4565-9164-39C4925E467B}',
-        ]);
-        if (r.exitCode == 0) {
-          final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-              .firstMatch(r.stdout.toString());
-          var path = m?.group(1)?.trim() ?? '';
-          path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
-            return Platform.environment[mm.group(1)] ?? mm.group(0)!;
-          });
-          if (path.isNotEmpty) return Directory(path);
-        }
-      } catch (_) {}
-    }
     final home =
         Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
     if (home != null && home.isNotEmpty) {
-      return Directory(
-          '$home${Platform.pathSeparator}Downloads');
+      return Directory('$home${Platform.pathSeparator}Downloads');
     }
   } catch (_) {}
   return Directory.systemTemp;
@@ -369,7 +352,8 @@ class DiagnosticsLog {
     }
   }
 
-  /// Whole current log (buffer flushed first), for Copy log.
+  /// Whole current log (buffer flushed first), for Copy Log /
+  /// Send log (both trim to their newest-lines budget).
   /// Returns '' when there is nothing yet. Never throws.
   String readAll() {
     try {
@@ -398,7 +382,9 @@ final RegExp _sendRtspRe =
 final RegExp _sendUserinfoRe = RegExp(r'://[^/\s:@]+:[^/\s@]+@');
 final RegExp _sendIpv4Re = RegExp(r'\b(\d{1,3}\.){3}\d{1,3}\b');
 
-String _sanitizeForSend(String line) {
+/// Sanitize one log line for sharing/logging outside the app:
+/// profile paths, UNC hosts, credentials, IPs, camera URLs.
+String sanitizeLogLine(String line) {
   var s = redactSensitive(line);
   s = s.replaceAllMapped(_sendSecretRe, (m) => '${m.group(1)}=<redacted>');
   s = s.replaceAll(_sendRtspRe, 'rtsp://[redacted]');
@@ -420,9 +406,9 @@ String sendLogIssueUrl(String log, String version) {
       'What happened:\n\n\n---\n'
       'Utility Closet $version\n'
       'OS: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n\n'
-      'Diagnostics log${truncated ? ' (newest lines only — Copy Log grabs the full log)' : ''}:\n'
+      'Diagnostics log${truncated ? ' (newest lines only — Copy Log grabs the newest ~24,000 characters)' : ''}:\n'
       '```\n$tail\n```\n';
-  final lines = log.split('\n').map(_sanitizeForSend).toList();
+  final lines = log.split('\n').map(sanitizeLogLine).toList();
   if (lines.isEmpty || (lines.length == 1 && lines.single.isEmpty)) {
     lines
       ..clear()
@@ -452,6 +438,60 @@ String sendLogIssueUrl(String log, String version) {
   }
   if (kept.length < lines.length) truncated = true;
   return '$base${Uri.encodeComponent(body(kept.join('\n'), truncated))}';
+}
+
+/// Copy Log budget: the newest whole lines that fit in about
+/// this many characters, header included. The persistent log
+/// can be ~1 MB; pasting all of it into a chat/issue is useless
+/// and can fail outright, so Copy Log takes the newest tail.
+const int copyLogMaxChars = 24000;
+
+/// Build the Copy Log clipboard text from [log]: a header naming
+/// when it was copied and how many of the total lines are
+/// included, then the newest whole lines that fit the budget.
+/// Every line is sanitized the same way Send log sanitizes
+/// (profile paths, UNC hosts, credentials, IPs, camera URLs),
+/// even though the persistent log was already redacted at write
+/// time — the in-app log fallback is not. A single newest line
+/// longer than the whole budget is tail-truncated (marked with
+/// an ellipsis) rather than copying nothing. Pure and testable.
+({String text, int copiedLines, int totalLines}) buildCopyLog(
+  String log, {
+  DateTime? now,
+  int maxChars = copyLogMaxChars,
+}) {
+  final when = now ?? DateTime.now();
+  final trimmed = log.trimRight();
+  final lines = trimmed.isEmpty
+      ? const <String>[]
+      : trimmed.split('\n').map(sanitizeLogLine).toList();
+  String header(int n) =>
+      'Utility Closet diagnostics (copied ${when.toIso8601String()}, '
+      'newest $n of ${lines.length} lines)';
+  if (lines.isEmpty) {
+    return (text: '${header(0)}\n(log is empty)', copiedLines: 0, totalLines: 0);
+  }
+  // Reserve room for the header (its length depends on the
+  // counts, so budget against the widest it can get).
+  final budget = maxChars - header(lines.length).length - 1;
+  final kept = <String>[];
+  var used = 0;
+  for (var i = lines.length - 1; i >= 0; i--) {
+    final cost = lines[i].length + (kept.isEmpty ? 0 : 1);
+    if (used + cost > budget) break;
+    kept.insert(0, lines[i]);
+    used += cost;
+  }
+  if (kept.isEmpty) {
+    final tail = lines.last;
+    final cut = budget > 1 ? tail.substring(tail.length - (budget - 1)) : '';
+    kept.add('…$cut');
+  }
+  return (
+    text: '${header(kept.length)}\n${kept.join('\n')}',
+    copiedLines: kept.length,
+    totalLines: lines.length,
+  );
 }
 
 /// Short update fingerprint (name@updated digest=prefix) for

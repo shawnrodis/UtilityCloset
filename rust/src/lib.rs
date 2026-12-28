@@ -68,10 +68,213 @@ fn no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
 
-fn new_cmd(program: &str) -> Command {
-    let mut c = Command::new(program);
-    no_window(&mut c);
-    c
+/// Every console-capable spawn in the core goes through
+/// LoggedCommand (new_cmd = hidden, visible_cmd = the rare
+/// user-watched window): CREATE_NO_WINDOW on Windows for
+/// background / diagnostic / update spawns (reg, powershell,
+/// winget, taskkill, the update helper, the silent installer),
+/// so they never flash a console. The only visible consoles
+/// are the ones the user explicitly launched a tool to watch —
+/// SFC and DISM open their own `cmd /k` window via `start`
+/// (the launcher itself is still spawned hidden through here)
+/// — and the manual interactive installer. There are no
+/// batch-file helpers: the update / rollback helper is a temp
+/// copy of the app itself.
+///
+/// CMD-origin instrumentation: every spawn through here logs
+/// one line — timestamp, app, child pid, exe basename,
+/// redacted/sanitized args, creation flags, and parent
+/// context (parent pid, thread, and the call site that built
+/// the command) — into the diagnostics log, so a stray console
+/// window can be traced to the exact spawn that made it.
+struct LoggedCommand {
+    cmd: Command,
+    program: String,
+    args: Vec<String>,
+    flags: &'static str,
+    context: String,
+}
+
+/// Spawn mode label for log lines naming a background spawn.
+const SPAWN_HIDDEN: &str = "hidden CREATE_NO_WINDOW";
+const FLAGS_HIDDEN: &str = "CREATE_NO_WINDOW(0x08000000)";
+const FLAGS_VISIBLE: &str = "none(0x00000000) user-visible";
+
+/// One spawn argument, safe to log: profile paths / UNC hosts
+/// redacted, credential-looking assignments and URL userinfo
+/// masked, length capped.
+fn scrub_spawn_arg(arg: &str) -> String {
+    let mut out = redact_sensitive(arg);
+    let lower = out.to_ascii_lowercase();
+    for key in ["password", "passwd", "token", "secret", "api_key", "api-key", "authorization"] {
+        if let Some(pos) = lower.find(key) {
+            let after = pos + key.len();
+            if out[after..].starts_with(['=', ':', ' ']) {
+                out = format!("{}=<redacted>", &out[..after]);
+                break;
+            }
+        }
+    }
+    if let Some(scheme_end) = out.find("://") {
+        if let Some(at) = out[scheme_end + 3..].find('@') {
+            let host_start = scheme_end + 3 + at + 1;
+            out = format!("{}://[redacted]@{}", &out[..scheme_end], &out[host_start..]);
+        }
+    }
+    if out.chars().count() > 200 {
+        out = format!("{}…", out.chars().take(200).collect::<String>());
+    }
+    out
+}
+
+/// Append one spawn line to the diagnostics log Dart
+/// registered (so Copy Log / Send log carry it), falling back
+/// to the on-disk log before registration. Never panics,
+/// never blocks the spawn on failure.
+fn spawn_log(msg: &str) {
+    use std::io::Write;
+    let line = format!(
+        "{} {msg}\n",
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f")
+    );
+    let log_file = CRASH_CONTEXT
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|(_, l)| l.clone()));
+    match log_file {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        None => disk_log(msg),
+    }
+}
+
+impl LoggedCommand {
+    fn new(program: &str, hidden: bool, context: String) -> Self {
+        let mut cmd = Command::new(program);
+        if hidden {
+            no_window(&mut cmd);
+        }
+        LoggedCommand {
+            cmd,
+            program: program.to_string(),
+            args: Vec::new(),
+            flags: if hidden { FLAGS_HIDDEN } else { FLAGS_VISIBLE },
+            context,
+        }
+    }
+
+    /// Name the parent context explicitly (overrides the
+    /// call-site location): e.g. "user tool: SFC".
+    fn context(&mut self, context: &str) -> &mut Self {
+        self.context = context.to_string();
+        self
+    }
+
+    fn arg<S: AsRef<std::ffi::OsStr>>(&mut self, arg: S) -> &mut Self {
+        self.args.push(arg.as_ref().to_string_lossy().into_owned());
+        self.cmd.arg(arg);
+        self
+    }
+
+    fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        for arg in args {
+            self.arg(arg);
+        }
+        self
+    }
+
+    fn stdout(&mut self, cfg: std::process::Stdio) -> &mut Self {
+        self.cmd.stdout(cfg);
+        self
+    }
+
+    fn stderr(&mut self, cfg: std::process::Stdio) -> &mut Self {
+        self.cmd.stderr(cfg);
+        self
+    }
+
+    fn log_spawn(&self, pid: Option<u32>, error: Option<&std::io::Error>) {
+        let exe = std::path::Path::new(&self.program)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.program.clone());
+        let args: Vec<String> = self.args.iter().map(|a| scrub_spawn_arg(a)).collect();
+        spawn_log(&format!(
+            "spawn: app=UtilityCloset pid={} exe={exe} args={args:?} \
+             flags={} parent=UtilityCloset parent_pid={} thread={:?} context={}{}",
+            pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
+            self.flags,
+            std::process::id(),
+            std::thread::current().id(),
+            self.context,
+            error.map(|e| format!(" error={e}")).unwrap_or_default(),
+        ));
+    }
+
+    fn spawn(&mut self) -> std::io::Result<std::process::Child> {
+        match self.cmd.spawn() {
+            Ok(child) => {
+                self.log_spawn(Some(child.id()), None);
+                Ok(child)
+            }
+            Err(e) => {
+                self.log_spawn(None, Some(&e));
+                Err(e)
+            }
+        }
+    }
+
+    fn output(&mut self) -> std::io::Result<std::process::Output> {
+        self.cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = self.spawn()?;
+        child.wait_with_output()
+    }
+
+    fn status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.spawn()?;
+        child.wait()
+    }
+}
+
+/// Hidden spawn (CREATE_NO_WINDOW): the default for every
+/// background / diagnostic / update / tool-output spawn.
+/// track_caller so the spawn log names the exact call site.
+#[track_caller]
+fn new_cmd(program: &str) -> LoggedCommand {
+    let loc = std::panic::Location::caller();
+    LoggedCommand::new(
+        program,
+        true,
+        format!("{}:{}", loc.file(), loc.line()),
+    )
+}
+
+/// Visible spawn: only for a window the user explicitly
+/// launched to watch (manual interactive installer).
+#[track_caller]
+fn visible_cmd(program: &str) -> LoggedCommand {
+    let loc = std::panic::Location::caller();
+    LoggedCommand::new(
+        program,
+        false,
+        format!("{}:{}", loc.file(), loc.line()),
+    )
 }
 
 /// On-disk log readable without the app (%APPDATA%\UtilityCloset\
@@ -503,6 +706,7 @@ fn computer_name() -> String {
 
 /// Run a PowerShell snippet hidden and return its stdout (trimmed).
 /// Used for live system snapshots (drives, printers, monitors).
+#[track_caller]
 fn run_ps(script: &str) -> Result<String, String> {
     let out = new_cmd("powershell")
         .args(["-NoProfile", "-Command", script])
@@ -525,6 +729,7 @@ fn run_ps(script: &str) -> Result<String, String> {
 /// True only when some line contains "successfully" AND the process
 /// succeeded — exactly egui's `run_logged` (which is why a silent
 /// tool such as rundll32 printui reports not-ok; see uc_add_printers).
+#[track_caller]
 fn run_logged(program: &str, args: &[&str]) -> (bool, Vec<String>) {
     match new_cmd(program).args(args).output() {
         Ok(o) => {
@@ -558,6 +763,7 @@ fn reg_add(key: &str, name: &str, typ: &str, value: &str) -> bool {
     reg_add_err(key, name, typ, value).is_ok()
 }
 
+#[track_caller]
 fn reg_add_err(key: &str, name: &str, typ: &str, value: &str) -> Result<(), String> {
     match new_cmd("reg")
         .args(["add", key, "/v", name, "/t", typ, "/d", value, "/f"])
@@ -573,6 +779,7 @@ fn reg_add_err(key: &str, name: &str, typ: &str, value: &str) -> Result<(), Stri
     }
 }
 
+#[track_caller]
 fn reg_add_default(key: &str, value: &str) -> bool {
     matches!(
         new_cmd("reg")
@@ -582,6 +789,7 @@ fn reg_add_default(key: &str, value: &str) -> bool {
     )
 }
 
+#[track_caller]
 fn reg_delete_key(key: &str) -> bool {
     matches!(
         new_cmd("reg").args(["delete", key, "/f"]).status(),
@@ -589,6 +797,7 @@ fn reg_delete_key(key: &str) -> bool {
     )
 }
 
+#[track_caller]
 fn reg_query(key: &str, name: &str) -> Result<String, String> {
     let out = new_cmd("reg")
         .args(["query", key, "/v", name])
@@ -2008,10 +2217,27 @@ fn delete_backups_vec() -> (Vec<String>, usize) {
 // Repairs
 // ---------------------------------------------------------------------------
 
-fn restart_explorer_vec() {
-    let _ = new_cmd("taskkill").args(["/IM", "explorer.exe", "/F"]).status();
+fn restart_explorer_vec() -> Vec<String> {
+    let mut log = Vec::new();
+    match new_cmd("taskkill").args(["/IM", "explorer.exe", "/F"]).spawn() {
+        Ok(mut child) => {
+            log.push(format!(
+                "spawn: taskkill explorer.exe pid={} mode={SPAWN_HIDDEN}",
+                child.id()
+            ));
+            let _ = child.wait();
+        }
+        Err(e) => log.push(format!("ERROR: taskkill explorer spawn failed: {e}")),
+    }
     std::thread::sleep(Duration::from_secs(2));
-    let _ = new_cmd("explorer.exe").spawn();
+    match new_cmd("explorer.exe").spawn() {
+        Ok(child) => log.push(format!(
+            "spawn: explorer.exe pid={} mode={SPAWN_HIDDEN} (shell restart)",
+            child.id()
+        )),
+        Err(e) => log.push(format!("ERROR: explorer.exe spawn failed: {e}")),
+    }
+    log
 }
 
 // ---------------------------------------------------------------------------
@@ -2112,7 +2338,8 @@ fn tray_reg_args(args: &[&str]) -> Vec<String> {
     out
 }
 
-fn tray_reg(args: &[&str]) -> Command {
+#[track_caller]
+fn tray_reg(args: &[&str]) -> LoggedCommand {
     let mut cmd = new_cmd("reg");
     cmd.args(tray_reg_args(args));
     cmd
@@ -2810,10 +3037,13 @@ fn unpin_copilot_from_taskbar() -> bool {
 /// once, so restore launches it, waits a few seconds, and
 /// reports whether its process is actually running.
 fn launch_copilot() -> bool {
-    let spawned = new_cmd("explorer")
+    let spawned = match new_cmd("explorer")
         .arg(r"shell:AppsFolder\Microsoft.Copilot_8wekyb3d8bbwe!App")
         .spawn()
-        .is_ok();
+    {
+        Ok(_child) => true,
+        Err(_) => false,
+    };
     if !spawned {
         return false;
     }
@@ -3717,9 +3947,12 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
 // Failed-install guard (FileNamerAI pattern): an installer that exits
 // 0 without proving the new build landed (marker empty / unchanged /
 // wrong version) rolls back to the backup instead of relaunching the
-// unproven build; a build that fails to land twice is blocked from
-// automatic retry (manual Check / Reinstall still installs it), so a
-// deterministic failure cannot retry every ~10 minutes forever; and a
+// unproven build; a build that fails to land twice pauses automatic
+// retry for at most 24 hours, per fingerprint (manual Check /
+// Reinstall still installs it, a re-uploaded build is never blocked,
+// expiry or a proven install clears it), so a deterministic failure
+// cannot retry every ~10 minutes, but no build is quarantined
+// forever; and a
 // landed build must prove its first launch (startup completes) or the
 // next start rolls back to the kept backup and blocks that build.
 // Downloading lives in Dart (progress UI); verification (exact name,
@@ -3796,13 +4029,26 @@ struct UpdateState {
     #[serde(default)]
     pending_backup_path: String,
     /// Build that failed to land / crashed on first launch, and how
-    /// many times. At two failures it is blocked from automatic
-    /// retry; a manual Check / Reinstall still installs it, and a
-    /// proven install of it clears the block.
+    /// many times. At two failures automatic retry pauses until
+    /// failed_blocked_until (at most 24 h); a manual Check /
+    /// Reinstall still installs it, and a proven install of it
+    /// clears the block.
     #[serde(default)]
     failed_fingerprint: String,
     #[serde(default)]
     failed_count: u32,
+    /// Epoch seconds when the failed-install block for
+    /// failed_fingerprint expires. Set when the block is
+    /// created, at most FAILED_BLOCK_SECS (24 h) out — the
+    /// block is per-fingerprint and never permanent: after
+    /// expiry the build is offered automatically again, a
+    /// re-uploaded build (new fingerprint) is never blocked,
+    /// and a proven install clears it. 0 = no expiry recorded
+    /// (legacy state written before expiry existed; the first
+    /// update check stamps a bounded expiry — see
+    /// expire_failed_block).
+    #[serde(default)]
+    failed_blocked_until: i64,
     #[serde(default)]
     changelog_dismissed_fingerprint: String,
     #[serde(default)]
@@ -3846,11 +4092,68 @@ fn needs_baseline(current: &str, latest: &str, installed_fingerprint: &str) -> b
             .unwrap_or(true)
 }
 
+/// How long a failed-install block lasts at most: 24 hours
+/// from when the second failure (or first-launch crash) is
+/// recorded. After that the same build is offered automatically
+/// again — a transient cause (locked file, AV scan, reboot
+/// pending) must not quarantine a build forever.
+const FAILED_BLOCK_SECS: i64 = 24 * 60 * 60;
+
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Clear the failed-install block entirely (proven install,
+/// hand-installed baseline, or expiry).
+fn clear_failed_block(state: &mut UpdateState) {
+    state.failed_fingerprint.clear();
+    state.failed_count = 0;
+    state.failed_blocked_until = 0;
+}
+
+/// True while the block on exactly this fingerprint is live at
+/// `now`. A different fingerprint is never blocked by it, and
+/// an expired block blocks nothing. Legacy state with no
+/// expiry recorded counts as live here; expire_failed_block
+/// stamps it a bounded expiry at the first check so it cannot
+/// stay permanent.
+fn failed_block_live(state: &UpdateState, fingerprint: &str, now: i64) -> bool {
+    !fingerprint.is_empty()
+        && state.failed_fingerprint == fingerprint
+        && state.failed_count >= 2
+        && (state.failed_blocked_until == 0 || now < state.failed_blocked_until)
+}
+
+/// Settle the block against the clock. Expired: cleared, so
+/// the build is offered automatically again (and a further
+/// failure starts a fresh count). Legacy (blocked, no expiry
+/// recorded): stamp an expiry at most 24 h out, so a block
+/// written by an older build becomes bounded instead of
+/// permanent. Returns true when state changed.
+fn expire_failed_block(state: &mut UpdateState, now: i64) -> bool {
+    if state.failed_count < 2 || state.failed_fingerprint.is_empty() {
+        return false;
+    }
+    if state.failed_blocked_until == 0 {
+        state.failed_blocked_until = now + FAILED_BLOCK_SECS;
+        return true;
+    }
+    if now >= state.failed_blocked_until {
+        clear_failed_block(state);
+        return true;
+    }
+    false
+}
+
 /// Pure decision: "available" | "patch_available" | "up_to_date" |
 /// "older" | "blocked_failed". Never offers a downgrade. A dismissed
 /// banner never blocks an automatic update (pre-1.2.6 dismissals
 /// included); only the post-update changelog note is dismissible.
-/// A build that already failed to land twice is not auto-retried —
+/// A build that already failed to land twice is not auto-retried
+/// while its block is live (at most 24 h, per-fingerprint) —
 /// "blocked_failed" for automatic checks, still offered to a manual
 /// Check (Reinstall bypasses the check entirely) so the user can
 /// force one more try after fixing whatever broke it.
@@ -3860,6 +4163,7 @@ fn update_decision(
     fingerprint: &str,
     state: &UpdateState,
     manual: bool,
+    now: i64,
 ) -> &'static str {
     let would_offer = if parse_ver(latest) > parse_ver(current) {
         "available"
@@ -3874,9 +4178,7 @@ fn update_decision(
     };
     if !manual
         && (would_offer == "available" || would_offer == "patch_available")
-        && !fingerprint.is_empty()
-        && state.failed_fingerprint == fingerprint
-        && state.failed_count >= 2
+        && failed_block_live(state, fingerprint, now)
     {
         "blocked_failed"
     } else {
@@ -3928,12 +4230,19 @@ fn pending_landed(state: &UpdateState, current: &str, marker: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn count_failed(state: &mut UpdateState, fingerprint: &str) {
+fn count_failed(state: &mut UpdateState, fingerprint: &str, now: i64) {
     if state.failed_fingerprint == fingerprint && !fingerprint.is_empty() {
         state.failed_count += 1;
     } else {
         state.failed_fingerprint = fingerprint.to_string();
         state.failed_count = 1;
+        state.failed_blocked_until = 0;
+    }
+    // The block starts when the second failure lands and
+    // expires at most 24 h later; a further failure during a
+    // manual retry re-stamps a fresh bounded window.
+    if state.failed_count >= 2 {
+        state.failed_blocked_until = now + FAILED_BLOCK_SECS;
     }
 }
 
@@ -4001,6 +4310,7 @@ fn reconcile_update_state(
     state: &mut UpdateState,
     current: &str,
     marker: &str,
+    now: i64,
 ) -> (bool, ReconcileAction) {
     if state.pending_fingerprint.is_empty() || state.pending_proven {
         return (false, ReconcileAction::None);
@@ -4020,8 +4330,9 @@ fn reconcile_update_state(
             let version = state.pending_version.clone();
             state.failed_fingerprint = state.pending_fingerprint.clone();
             state.failed_count = 2;
+            state.failed_blocked_until = now + FAILED_BLOCK_SECS;
             state.last_result = format!(
-                "v{version} crashed on first launch; rolling back and blocking automatic retry"
+                "v{version} crashed on first launch; rolling back and pausing automatic retry for up to 24 hours"
             );
             clear_pending(state);
             return (true, ReconcileAction::RollbackCrash { backup_path, version });
@@ -4034,9 +4345,9 @@ fn reconcile_update_state(
         return (true, ReconcileAction::AwaitingProof);
     }
     // Not landed: install failed / rolled back / cancelled.
-    count_failed(state, &state.pending_fingerprint.clone());
+    count_failed(state, &state.pending_fingerprint.clone(), now);
     state.last_result = format!(
-        "update to v{} did not take (still on v{current}); rolled back or cancelled (failure {} of 2 before automatic retry stops)",
+        "update to v{} did not take (still on v{current}); rolled back or cancelled (failure {} of 2 before automatic retry pauses for up to 24 hours)",
         state.pending_version, state.failed_count
     );
     clear_pending(state);
@@ -4059,8 +4370,7 @@ fn prove_first_launch(state: &mut UpdateState, current: &str, marker: &str) -> b
     state.pending_proven = true;
     state.pending_old_marker = marker.to_string();
     if state.failed_fingerprint == state.pending_fingerprint {
-        state.failed_fingerprint.clear();
-        state.failed_count = 0;
+        clear_failed_block(state);
     }
     state.last_result = format!("installed v{}", state.pending_version);
     true
@@ -4099,7 +4409,7 @@ fn reconcile_once(current: &str) -> ReconcileAction {
     let path = update_state_path();
     let mut state = load_update_state_from(&path);
     let (changed, action) =
-        reconcile_update_state(&mut state, current, &installed_marker());
+        reconcile_update_state(&mut state, current, &installed_marker(), now_epoch());
     if changed {
         save_update_state_to(&path, &state);
     }
@@ -4184,12 +4494,22 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         // so its block is cleared with the baseline.
         state.installed_fingerprint = fingerprint.clone();
         if state.failed_fingerprint == fingerprint {
-            state.failed_fingerprint.clear();
-            state.failed_count = 0;
+            clear_failed_block(&mut state);
         }
         save_update_state_to(&state_path, &state);
     }
-    let status = update_decision(current_version, &version, &fingerprint, &state, manual);
+    // The failed-install block expires (at most 24 h, and a
+    // legacy block with no expiry gets a bounded one stamped
+    // here) — it must never quarantine a build permanently.
+    if expire_failed_block(&mut state, now_epoch()) {
+        disk_log(&format!(
+            "update: failed-install block settled (fingerprint now {:?}, blocked_until {})",
+            state.failed_fingerprint, state.failed_blocked_until
+        ));
+        save_update_state_to(&state_path, &state);
+    }
+    let status = update_decision(
+        current_version, &version, &fingerprint, &state, manual, now_epoch());
     serde_json::json!({
         "available": status == "available" || status == "patch_available",
         "patch": status == "patch_available",
@@ -4208,6 +4528,7 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         "changelog": changelog_value(&state, current_version),
         "last_result": state.last_result,
         "failed_count": state.failed_count,
+        "failed_blocked_until": state.failed_blocked_until,
     })
 }
 
@@ -4276,145 +4597,444 @@ fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, di
     serde_json::json!({ "ok": true, "sha256": sha, "size": total })
 }
 
-/// The helper .bat that outlives the app: wait for the app to
-/// exit, back up the current install, install (silently with
-/// NSIS /S for automatic updates — never an interactive fallback
-/// nobody asked for; interactively only when the user explicitly
-/// chose the manual installer), prove the new build landed
-/// (installer exit code + exe present + version.txt marker
-/// changed to the expected version), roll back to the backup if
-/// it did not — including an installer that exits 0 but leaves
-/// the marker empty, unchanged, or at the wrong version, which
-/// must never relaunch the unproven build — and relaunch
-/// preserving tray-hidden state. The backup is kept after a
-/// proven install until the new build proves its first launch.
-/// The fingerprint is NOT recorded here: the relaunched app
-/// records it only after first-launch proof.
-fn build_update_bat(
-    installer: &str,
+/// Native update/rollback helper — no batch file. The helper
+/// that outlives the app is a temp copy of the app itself
+/// (exe + DLLs + data), spawned hidden with
+/// `--update-helper <config.json>`; Dart's main() routes that
+/// straight back into uc_run_update_helper. A temp copy is
+/// required because the installer replaces the install folder,
+/// including the running exe — the helper cannot live there.
+/// It waits for the app process to exit, backs up the current
+/// install, installs (silently with NSIS /S for automatic
+/// updates — never an interactive fallback nobody asked for;
+/// interactively only when the user explicitly chose the
+/// manual installer), proves the new build landed (installer
+/// exit code + exe present + version.txt marker changed to the
+/// expected version), rolls back to the backup if it did not —
+/// including an installer that exits 0 but leaves the marker
+/// empty, unchanged, or at the wrong version, which must never
+/// relaunch the unproven build — and relaunches preserving
+/// tray-hidden state. The backup is kept after a proven
+/// install until the new build proves its first launch. The
+/// fingerprint is NOT recorded here: the relaunched app
+/// records it only after first-launch proof. Every spawn logs
+/// its pid and mode.
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct HelperConfig {
+    /// "update" | "rollback"
+    mode: String,
+    installer: String,
     silent: bool,
-    current_exe: &str,
-    version: &str,
+    version: String,
+    /// The app exe in the install folder (relaunch fallback).
+    current_exe: String,
+    /// Install folder, derived from the running exe — never
+    /// hardcoded: the NSIS installer is 32-bit and lands in
+    /// Program Files (x86), and hardcoding %ProgramFiles% made
+    /// the old helper read a stale/absent marker and roll back
+    /// good installs (field log Dec 26).
+    instdir: String,
+    backup_path: String,
+    result_path: String,
     relaunch_tray: bool,
-) -> String {
-    let installer = installer.replace('"', "");
-    let current_exe = current_exe.replace('"', "");
-    let version = version.replace('"', "");
-    let tray_arg = if relaunch_tray { " --tray" } else { "" };
-    // The NSIS installer is 32-bit and lands in Program Files
-    // (x86); hardcoding %ProgramFiles% here made the proof check
-    // read a stale/absent marker and roll back good installs
-    // (field log Dec 26: "install failed (rc=0); rolling back").
-    // Derive the install dir from the running exe instead.
-    let instdir = std::path::Path::new(&current_exe)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| r"%ProgramFiles%\UtilityCloset".to_string());
-    // start /wait either way: the installer is a GUI-subsystem
-    // exe, so a bare invocation returns immediately and the
-    // proof/relaunch below would race the install. /S keeps the
-    // automatic path silent — waiting is not interactive.
-    let install_cmd = if silent {
-        format!("start /wait \"\" \"{installer}\" /S\r\n")
-    } else {
-        format!("start /wait \"\" \"{installer}\"\r\n")
-    };
-    format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set \"INSTDIR={instdir}\"\r\n\
-         set \"BACKUP=%APPDATA%\\UtilityCloset\\rollback\"\r\n\
-         set \"RESULT=%APPDATA%\\UtilityCloset\\update-result.txt\"\r\n\
-         if not exist \"%APPDATA%\\UtilityCloset\" mkdir \"%APPDATA%\\UtilityCloset\"\r\n\
-         timeout /t 2 /nobreak >nul\r\n\
-         set /a tries=0\r\n\
-         :waitloop\r\n\
-         tasklist /FI \"IMAGENAME eq utility_closet_flutter.exe\" 2>nul | find /I \"utility_closet_flutter.exe\" >nul\r\n\
-         if errorlevel 1 goto backup\r\n\
-         set /a tries+=1\r\n\
-         if %tries% GEQ 30 goto backup\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         goto waitloop\r\n\
-         :backup\r\n\
-         set \"OLDMARK=\"\r\n\
-         if exist \"%INSTDIR%\\version.txt\" set /p OLDMARK=<\"%INSTDIR%\\version.txt\"\r\n\
-         if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
-         if exist \"%BACKUP%\" rmdir /s /q \"%BACKUP%\"\r\n\
-         robocopy \"%INSTDIR%\" \"%BACKUP%\" /E /NFL /NDL /NJH /NJS /NP >nul\r\n\
-         )\r\n\
-         {install_cmd}\
-         set RC=%ERRORLEVEL%\r\n\
-         set \"NEWMARK=\"\r\n\
-         if exist \"%INSTDIR%\\version.txt\" set /p NEWMARK=<\"%INSTDIR%\\version.txt\"\r\n\
-         set \"NEWVER=\"\r\n\
-         for /f \"tokens=1\" %%V in (\"%NEWMARK%\") do set \"NEWVER=%%V\"\r\n\
-         if not \"%RC%\"==\"0\" goto rollback\r\n\
-         if not exist \"%INSTDIR%\\utility_closet_flutter.exe\" goto rollback\r\n\
-         if \"%NEWMARK%\"==\"\" goto rollback\r\n\
-         if \"%NEWMARK%\"==\"%OLDMARK%\" goto rollback\r\n\
-         if not \"%NEWVER%\"==\"{version}\" goto rollback\r\n\
-         >\"%RESULT%\" echo installed v{version} (marker %NEWMARK% instdir=%INSTDIR%); awaiting first-launch proof\r\n\
-         goto relaunch\r\n\
-         :rollback\r\n\
-         >\"%RESULT%\" echo install not proven (rc=%RC% marker=%NEWMARK% instdir=%INSTDIR%); rolling back, fingerprint not recorded\r\n\
-         if exist \"%BACKUP%\\utility_closet_flutter.exe\" robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR /NFL /NDL /NJH /NJS /NP >nul\r\n\
-         :relaunch\r\n\
-         if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
-         start \"\" \"%INSTDIR%\\utility_closet_flutter.exe\"{tray_arg}\r\n\
-         ) else (\r\n\
-         start \"\" \"{current_exe}\"{tray_arg}\r\n\
-         )\r\n\
-         del \"%~f0\"\r\n"
-    )
+    /// App process to wait out before touching the install
+    /// folder. By pid, not image name: the helper itself runs
+    /// under the same exe name from its temp copy.
+    wait_pid: u32,
+    /// Test override for the relaunched exe; empty in production.
+    #[serde(default)]
+    relaunch_exe: String,
 }
 
-/// Crash-on-first-launch rollback .bat: the landed build started
-/// once, never proved itself, and started again — wait for it to
-/// exit, restore the kept backup over the install folder, and
-/// relaunch the old build preserving tray-hidden state. Spawned
-/// by the crashing build itself (uc_reconcile_update) before
-/// runApp; the pending record is already cleared and the build
-/// blocked, so the relaunched old build cannot loop.
-fn build_rollback_bat(current_exe: &str, backup_path: &str, relaunch_tray: bool) -> String {
-    let current_exe = current_exe.replace('"', "");
-    let backup_path = backup_path.replace('"', "");
-    let tray_arg = if relaunch_tray { " --tray" } else { "" };
-    // The NSIS installer is 32-bit and lands in Program Files
-    // (x86); hardcoding %ProgramFiles% here made the proof check
-    // read a stale/absent marker and roll back good installs
-    // (field log Dec 26: "install failed (rc=0); rolling back").
-    // Derive the install dir from the running exe instead.
-    let instdir = std::path::Path::new(&current_exe)
+fn helper_config(
+    mode: &str,
+    installer: &str,
+    silent: bool,
+    version: &str,
+    current_exe: &str,
+    backup_path: &str,
+    relaunch_tray: bool,
+) -> HelperConfig {
+    // String-based parent: Path::parent only understands the
+    // host separator, and the config must derive the Windows
+    // install folder correctly wherever it is built/tested.
+    let instdir = current_exe
+        .rsplit_once(['\\', '/'])
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default();
+    let result_path = update_state_path()
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| r"%ProgramFiles%\UtilityCloset".to_string());
-    format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set \"INSTDIR={instdir}\"\r\n\
-         set \"BACKUP={backup_path}\"\r\n\
-         set \"RESULT=%APPDATA%\\UtilityCloset\\update-result.txt\"\r\n\
-         timeout /t 2 /nobreak >nul\r\n\
-         set /a tries=0\r\n\
-         :waitloop\r\n\
-         tasklist /FI \"IMAGENAME eq utility_closet_flutter.exe\" 2>nul | find /I \"utility_closet_flutter.exe\" >nul\r\n\
-         if errorlevel 1 goto restore\r\n\
-         set /a tries+=1\r\n\
-         if %tries% GEQ 30 goto restore\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         goto waitloop\r\n\
-         :restore\r\n\
-         >\"%RESULT%\" echo crashed on first launch; rolled back to the previous build\r\n\
-         if exist \"%BACKUP%\\utility_closet_flutter.exe\" robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR /NFL /NDL /NJH /NJS /NP >nul\r\n\
-         if exist \"%INSTDIR%\\utility_closet_flutter.exe\" (\r\n\
-         start \"\" \"%INSTDIR%\\utility_closet_flutter.exe\"{tray_arg}\r\n\
-         ) else (\r\n\
-         start \"\" \"{current_exe}\"{tray_arg}\r\n\
-         )\r\n\
-         del \"%~f0\"\r\n"
-    )
+        .map(|d| d.join("update-result.txt").to_string_lossy().into_owned())
+        .unwrap_or_default();
+    HelperConfig {
+        mode: mode.to_string(),
+        installer: installer.to_string(),
+        silent,
+        version: version.to_string(),
+        current_exe: current_exe.to_string(),
+        instdir,
+        backup_path: backup_path.to_string(),
+        result_path,
+        relaunch_tray,
+        wait_pid: std::process::id(),
+        relaunch_exe: String::new(),
+    }
+}
+
+/// Copy a directory tree (install folder -> backup, install
+/// folder -> temp helper copy). Files are copied over; the
+/// destination is created as needed.
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Mirror src over dst (rollback restore): dst ends up exactly
+/// src, stale files from the failed build included in the
+/// removal. Refuses empty/root destinations and src == dst —
+/// this deletes a folder tree, so it fails closed.
+fn mirror_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if src.as_os_str().is_empty()
+        || dst.as_os_str().is_empty()
+        || src == dst
+        || dst.parent().is_none()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mirror_dir refused an unsafe path",
+        ));
+    }
+    if dst.exists() {
+        std::fs::remove_dir_all(dst)?;
+    }
+    copy_dir_recursive(src, dst)
+}
+
+/// Wait (bounded) for the app process to exit so its exe/DLLs
+/// unlock before the installer runs. Proceeds after the bound
+/// either way, like the old helper: a wedged app must not
+/// strand the update forever, and the proof step still guards
+/// the result. Returns true when the process is gone.
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true; // already gone (or not ours to wait on)
+        }
+        let rc = WaitForSingleObject(handle, timeout.as_millis() as u32);
+        CloseHandle(handle);
+        rc == 0 // WAIT_OBJECT_0: process exited
+    }
+}
+#[cfg(not(windows))]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn marker_at(instdir: &std::path::Path) -> String {
+    std::fs::read_to_string(instdir.join("version.txt"))
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Did the install prove itself? Installer exit 0 AND exe
+/// present AND marker non-empty, changed, and at the expected
+/// version. Anything else rolls back — an exit-0 installer
+/// that left the old build in place must never relaunch it as
+/// if it were the new one.
+fn install_proven(
+    rc: Option<i32>,
+    exe_exists: bool,
+    old_marker: &str,
+    new_marker: &str,
+    version: &str,
+) -> bool {
+    rc == Some(0)
+        && exe_exists
+        && !new_marker.is_empty()
+        && new_marker != old_marker
+        && new_marker.split_whitespace().next() == Some(version)
+}
+
+fn write_helper_result(cfg: &HelperConfig, text: &str) {
+    if cfg.result_path.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(&cfg.result_path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format!("{text}\n"));
+}
+
+/// Relaunch the app from the install folder (or the recorded
+/// exe), preserving tray-hidden state. Hidden spawn: the app
+/// is a GUI exe and must not gain a console. Returns the pid.
+fn relaunch_app(cfg: &HelperConfig, log: &mut Vec<String>) -> Option<u32> {
+    let instdir = std::path::Path::new(&cfg.instdir);
+    let installed_exe = instdir.join("utility_closet_flutter.exe");
+    let exe = if !cfg.relaunch_exe.is_empty() {
+        cfg.relaunch_exe.clone()
+    } else if installed_exe.exists() {
+        installed_exe.to_string_lossy().into_owned()
+    } else {
+        cfg.current_exe.clone()
+    };
+    let mut cmd = new_cmd(&exe);
+    cmd.context("update helper: relaunch app");
+    if cfg.relaunch_tray {
+        cmd.arg("--tray");
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            log.push(format!(
+                "relaunch spawn: {exe} pid={pid} mode={SPAWN_HIDDEN}{}",
+                if cfg.relaunch_tray { " --tray" } else { "" }
+            ));
+            Some(pid)
+        }
+        Err(e) => {
+            log.push(format!("ERROR: relaunch of {exe} failed: {e}"));
+            None
+        }
+    }
+}
+
+/// Run the helper to completion (called in the temp-copy
+/// process). Never panics on a failed step: each failure is
+/// logged and the rollback/relaunch still runs, so the user
+/// is never left with no app.
+fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
+    let helper_started = std::time::Instant::now();
+    spawn_log(&format!(
+        "helper start: app=UtilityCloset pid={} exe={} mode={} silent={}          version={} wait_pid={} parent_pid={} context=update helper (native temp copy, no batch)",
+        std::process::id(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "utility_closet_flutter.exe".into()),
+        cfg.mode,
+        cfg.silent,
+        cfg.version,
+        cfg.wait_pid,
+        cfg.wait_pid,
+    ));
+    let mut log: Vec<String> = Vec::new();
+    let instdir = std::path::PathBuf::from(&cfg.instdir);
+    let backup = std::path::PathBuf::from(&cfg.backup_path);
+    log.push(format!(
+        "helper start: mode={} pid={} wait_pid={} instdir={}",
+        cfg.mode,
+        std::process::id(),
+        cfg.wait_pid,
+        cfg.instdir
+    ));
+    // The app exits right after spawning us; give it a bounded
+    // window to actually go away and unlock its files.
+    std::thread::sleep(Duration::from_millis(500));
+    if !wait_for_pid_exit(cfg.wait_pid, Duration::from_secs(30)) {
+        log.push(format!(
+            "app pid {} still running after 30 s; proceeding anyway",
+            cfg.wait_pid
+        ));
+    }
+    let mut installer_pid: Option<u32> = None;
+    let ok;
+    if cfg.mode == "rollback" {
+        write_helper_result(
+            cfg,
+            "crashed on first launch; rolled back to the previous build",
+        );
+        if backup.join("utility_closet_flutter.exe").exists() {
+            match mirror_dir(&backup, &instdir) {
+                Ok(()) => log.push("rollback: backup restored over install folder".into()),
+                Err(e) => log.push(format!("ERROR: rollback restore failed: {e}")),
+            }
+        } else {
+            log.push("rollback: no backup exe found; install folder left as is".into());
+        }
+        ok = true;
+    } else {
+        let old_marker = marker_at(&instdir);
+        if instdir.join("utility_closet_flutter.exe").exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+            match copy_dir_recursive(&instdir, &backup) {
+                Ok(()) => log.push("backup: install folder copied to rollback backup".into()),
+                Err(e) => log.push(format!("ERROR: backup copy failed: {e}")),
+            }
+        }
+        // Silent installs spawn hidden; the manual interactive
+        // installer is the one the user explicitly chose to
+        // watch, so it keeps its window.
+        let (mut cmd, mode_label) = if cfg.silent {
+            let mut c = new_cmd(&cfg.installer);
+            c.context("update helper: silent installer");
+            c.arg("/S");
+            (c, SPAWN_HIDDEN)
+        } else {
+            let mut c = visible_cmd(&cfg.installer);
+            c.context("update helper: manual interactive installer (user-visible)");
+            (c, "user-visible interactive installer")
+        };
+        let rc = match cmd.spawn() {
+            Ok(mut child) => {
+                installer_pid = Some(child.id());
+                log.push(format!(
+                    "installer spawn: {} pid={} mode={mode_label}",
+                    cfg.installer,
+                    child.id()
+                ));
+                match child.wait() {
+                    Ok(status) => status.code(),
+                    Err(e) => {
+                        log.push(format!("ERROR: waiting on installer failed: {e}"));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                log.push(format!("ERROR: installer spawn failed: {e}"));
+                None
+            }
+        };
+        let new_marker = marker_at(&instdir);
+        let exe_exists = instdir.join("utility_closet_flutter.exe").exists();
+        ok = install_proven(rc, exe_exists, &old_marker, &new_marker, &cfg.version);
+        if ok {
+            write_helper_result(
+                cfg,
+                &format!(
+                    "installed v{} (marker {new_marker} instdir={}); awaiting first-launch proof",
+                    cfg.version, cfg.instdir
+                ),
+            );
+            log.push(format!(
+                "install proven: rc={rc:?} marker {old_marker:?} -> {new_marker:?}"
+            ));
+        } else {
+            write_helper_result(
+                cfg,
+                &format!(
+                    "install not proven (rc={} marker={new_marker} instdir={}); rolling back, fingerprint not recorded",
+                    rc.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                    cfg.instdir
+                ),
+            );
+            log.push(format!(
+                "install not proven: rc={rc:?} exe_exists={exe_exists} marker {old_marker:?} -> {new_marker:?}; rolling back"
+            ));
+            if backup.join("utility_closet_flutter.exe").exists() {
+                match mirror_dir(&backup, &instdir) {
+                    Ok(()) => log.push("rollback: backup restored over install folder".into()),
+                    Err(e) => log.push(format!("ERROR: rollback restore failed: {e}")),
+                }
+            }
+        }
+    }
+    let relaunch_pid = relaunch_app(cfg, &mut log);
+    for line in &log {
+        disk_log(&format!("update helper: {line}"));
+    }
+    spawn_log(&format!(
+        "helper exit: app=UtilityCloset pid={} mode={} ok={ok}          installer_pid={} relaunch_pid={} duration_ms={} context=update helper",
+        std::process::id(),
+        cfg.mode,
+        installer_pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
+        relaunch_pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
+        helper_started.elapsed().as_millis(),
+    ));
+    serde_json::json!({
+        "ok": ok,
+        "mode": cfg.mode,
+        "installer_pid": installer_pid,
+        "relaunch_pid": relaunch_pid,
+        "log": log,
+    })
+}
+
+/// Spawn the native helper: copy the install folder to a temp
+/// folder (the installer replaces the original, running exe
+/// included), write the config there, and launch the copy
+/// hidden with --update-helper. Stale helper copies from
+/// earlier updates are removed best-effort first (a still-
+/// running one simply refuses and is left). Returns
+/// (pid, mode label).
+fn spawn_update_helper(cfg: &HelperConfig) -> Result<(u32, &'static str), String> {
+    let instdir = std::path::Path::new(&cfg.instdir);
+    let exe_name = std::path::Path::new(&cfg.current_exe)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "helper: no current exe name".to_string())?;
+    let temp = std::env::temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&temp) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("UtilityCloset-helper-")
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let helper_dir = temp.join(format!(
+        "UtilityCloset-helper-{}-{stamp}",
+        std::process::id()
+    ));
+    copy_dir_recursive(instdir, &helper_dir)
+        .map_err(|e| format!("helper copy failed: {e}"))?;
+    let config_path = helper_dir.join("helper.json");
+    let config_text = serde_json::to_string(cfg)
+        .map_err(|e| format!("helper config failed: {e}"))?;
+    atomic_write(&config_path, &config_text)
+        .map_err(|e| format!("helper config write failed: {e}"))?;
+    let helper_exe = helper_dir.join(&exe_name);
+    let child = new_cmd(&helper_exe.to_string_lossy())
+        .context("update helper spawn (native temp copy, no batch)")
+        .arg("--update-helper")
+        .arg(config_path.to_string_lossy().as_ref())
+        .spawn()
+        .map_err(|e| format!("helper spawn failed: {e}"))?;
+    Ok((child.id(), SPAWN_HIDDEN))
 }
 
 // ---------------------------------------------------------------------------
@@ -4708,11 +5328,16 @@ pub extern "C" fn uc_run_sfc(_input: *const c_char) -> *mut c_char {
     // point), so there is no exit code to capture here — log
     // the spawn outcome and say so, instead of ignoring it.
     let log = match new_cmd("cmd")
+        .context("user tool: SFC (visible cmd /k window)")
         .args(["/c", "start", "cmd", "/k", "sfc", "/scannow"])
         .spawn()
     {
-        Ok(_) => vec![
+        Ok(child) => vec![
             "Launching sfc /scannow in a new window...".to_string(),
+            format!(
+                "spawn: sfc launcher pid={} mode=user-visible console (explicitly launched to watch); launcher itself hidden",
+                child.id()
+            ),
             "SFC runs in that window; its exit code is not captured here.".to_string(),
         ],
         Err(e) => vec![format!("ERROR: could not launch sfc /scannow: {e}")],
@@ -4744,9 +5369,13 @@ pub extern "C" fn uc_run_dism(input: *const c_char) -> *mut c_char {
     let mut cmd_args: Vec<String> = vec!["/c".into(), "start".into(), "cmd".into(), "/k".into(), "DISM.exe".into()];
     cmd_args.extend(args);
     let refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-    let log = match new_cmd("cmd").args(&refs).spawn() {
-        Ok(_) => vec![
+    let log = match new_cmd("cmd").context("user tool: DISM (visible cmd /k window)").args(&refs).spawn() {
+        Ok(child) => vec![
             format!("Launching DISM {label} in a new window..."),
+            format!(
+                "spawn: DISM launcher pid={} mode=user-visible console (explicitly launched to watch); launcher itself hidden",
+                child.id()
+            ),
             "DISM runs in that window; its exit code is not captured here.".to_string(),
         ],
         Err(e) => vec![format!("ERROR: could not launch DISM {label}: {e}")],
@@ -4803,7 +5432,10 @@ pub extern "C" fn uc_rebuild_icon_cache(_input: *const c_char) -> *mut c_char {
         }
     }
     match new_cmd("explorer.exe").spawn() {
-        Ok(_) => log.push("Explorer restarted. Icon cache will rebuild.".to_string()),
+        Ok(child) => log.push(format!(
+            "Explorer restarted (spawn: explorer.exe pid={} mode={SPAWN_HIDDEN}). Icon cache will rebuild.",
+            child.id()
+        )),
         Err(e) => log.push(format!(
             "ERROR: Explorer did not restart ({e}) — start explorer.exe manually."
         )),
@@ -4815,19 +5447,22 @@ pub extern "C" fn uc_rebuild_icon_cache(_input: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn uc_reboot(_input: *const c_char) -> *mut c_char {
     ffi_guard_ptr("uc_reboot", move || {
-    let ok = new_cmd("shutdown")
-        .args(["/r", "/f", "/t", "5"])
-        .spawn()
-        .is_ok();
-    json_ptr(serde_json::json!({ "ok": ok, "log": [] }))
+    let (ok, log) = match new_cmd("shutdown").args(["/r", "/f", "/t", "5"]).spawn() {
+        Ok(child) => (true, vec![format!(
+            "spawn: shutdown pid={} mode={SPAWN_HIDDEN}",
+            child.id()
+        )]),
+        Err(e) => (false, vec![format!("ERROR: shutdown spawn failed: {e}")]),
+    };
+    json_ptr(serde_json::json!({ "ok": ok, "log": log }))
     })
 }
 
 #[no_mangle]
 pub extern "C" fn uc_restart_explorer(_input: *const c_char) -> *mut c_char {
     ffi_guard_ptr("uc_restart_explorer", move || {
-    restart_explorer_vec();
-    json_ptr(serde_json::json!({ "ok": true, "log": [] }))
+    let log = restart_explorer_vec();
+    json_ptr(serde_json::json!({ "ok": true, "log": log }))
     })
 }
 
@@ -5153,12 +5788,15 @@ pub extern "C" fn uc_open_backup_folder(_input: *const c_char) -> *mut c_char {
     ffi_guard_ptr("uc_open_backup_folder", move || {
     let dir = backup_dir();
     let created = std::fs::create_dir_all(&dir).is_ok();
-    let ok = created
-        && new_cmd("explorer.exe")
-            .arg(dir.clone())
-            .spawn()
-            .is_ok();
-    json_ptr(serde_json::json!({ "ok": ok, "path": dir.to_string_lossy() }))
+    let (ok, pid) = if created {
+        match new_cmd("explorer.exe").arg(dir.clone()).spawn() {
+            Ok(child) => (true, Some(child.id())),
+            Err(_) => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    json_ptr(serde_json::json!({ "ok": ok, "path": dir.to_string_lossy(), "pid": pid }))
     })
 }
 
@@ -5212,12 +5850,14 @@ pub extern "C" fn uc_reconcile_update(input: *const c_char) -> *mut c_char {
     // single-instance claim, before runApp, so a crash anywhere in
     // startup still counts as the unproven first launch. Once per
     // process (see reconcile_once). On a crash-on-first-launch
-    // verdict this spawns the rollback .bat itself and reports
-    // "rollback" + spawned=true; Dart then exits and the .bat
-    // restores the backup and relaunches the old build. If the
-    // backup is missing or the .bat cannot spawn, spawned=false
-    // and Dart keeps running this build (pending already cleared,
-    // build blocked) rather than stranding the user with nothing.
+    // verdict this spawns the native rollback helper (a temp
+    // copy of the app, hidden, no batch file) itself and reports
+    // "rollback" + spawned=true + pid/mode; Dart then exits and
+    // the helper restores the backup and relaunches the old
+    // build. If the backup is missing or the helper cannot
+    // spawn, spawned=false and Dart keeps running this build
+    // (pending already cleared, build blocked for up to 24 h)
+    // rather than stranding the user with nothing.
     let text = cstr_to_string(input);
     let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let current = v
@@ -5243,23 +5883,33 @@ pub extern "C" fn uc_reconcile_update(input: *const c_char) -> *mut c_char {
             let current_exe = std::env::current_exe()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let bat = std::env::temp_dir().join("UtilityCloset-rollback.bat");
-            let bat_text = build_rollback_bat(
+            let cfg = helper_config(
+                "rollback",
+                "",
+                true,
+                &version,
                 &current_exe,
                 &backup.to_string_lossy(),
                 relaunch_tray,
             );
-            let spawned = backup.join("utility_closet_flutter.exe").exists()
-                && atomic_write(&bat, &bat_text).is_ok()
-                && new_cmd("cmd")
-                    .arg("/C")
-                    .arg(bat.to_string_lossy().as_ref())
-                    .spawn()
-                    .is_ok();
+            let (spawned, pid, mode) =
+                if backup.join("utility_closet_flutter.exe").exists() {
+                    match spawn_update_helper(&cfg) {
+                        Ok((pid, mode)) => (true, Some(pid), mode),
+                        Err(e) => {
+                            disk_log(&format!("rollback helper spawn failed: {e}"));
+                            (false, None, SPAWN_HIDDEN)
+                        }
+                    }
+                } else {
+                    (false, None, SPAWN_HIDDEN)
+                };
             json_ptr(serde_json::json!({
                 "action": "rollback",
                 "spawned": spawned,
                 "version": version,
+                "pid": pid,
+                "mode": mode,
             }))
         }
         ReconcileAction::None => {
@@ -5359,13 +6009,13 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
     // "version": "1.2.6", "relaunch_tray": bool}
     // Do NOT run the installer directly: it would try to replace the
     // running app exe while it is still locked, and the app exits
-    // immediately after this call. The helper .bat waits for exit,
+    // immediately after this call. The native helper (a temp copy
+    // of the app, spawned hidden — no batch file) waits for exit,
     // backs up the install, installs (silently for automatic
     // updates, with NO interactive fallback; interactively only
     // for an explicit manual install), proves the new build via
     // its version marker, rolls back on failure, and relaunches
-    // preserving tray-hidden state. The .bat survives the app
-    // exit because cmd owns it.
+    // preserving tray-hidden state.
     let text = cstr_to_string(input);
     let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let path = v
@@ -5379,15 +6029,115 @@ pub extern "C" fn uc_launch_installer(input: *const c_char) -> *mut c_char {
     let current_exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let bat = std::env::temp_dir().join("UtilityCloset-update.bat");
-    let bat_text = build_update_bat(&path, silent, &current_exe, &version, relaunch_tray);
-    let ok = atomic_write(&bat, &bat_text).is_ok()
-        && new_cmd("cmd")
-            .arg("/C")
-            .arg(bat.to_string_lossy().as_ref())
-            .spawn()
-            .is_ok();
-    json_ptr(serde_json::json!({ "ok": ok, "path": path, "silent": silent }))
+    let cfg = helper_config(
+        "update",
+        &path,
+        silent,
+        &version,
+        &current_exe,
+        &rollback_backup_path().to_string_lossy(),
+        relaunch_tray,
+    );
+    match spawn_update_helper(&cfg) {
+        Ok((pid, mode)) => json_ptr(serde_json::json!({
+            "ok": true, "path": path, "silent": silent,
+            "pid": pid, "mode": format!("{mode} native helper (no batch)"),
+        })),
+        Err(e) => {
+            disk_log(&format!("update helper spawn failed: {e}"));
+            json_ptr(serde_json::json!({
+                "ok": false, "path": path, "silent": silent,
+                "pid": null, "mode": SPAWN_HIDDEN, "error": e,
+            }))
+        }
+    }
+    })
+}
+
+/// Entry point for the temp-copy helper process
+/// (--update-helper <config.json>, routed here by Dart's
+/// main()). Input: {"config_path": ...}.
+#[no_mangle]
+pub extern "C" fn uc_run_update_helper(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_run_update_helper", move || {
+    let text = cstr_to_string(input);
+    let config_path = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("config_path")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| parse_name_input(&text));
+    let cfg: Option<HelperConfig> = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    match cfg {
+        Some(cfg) => json_ptr(run_update_helper(&cfg)),
+        None => json_ptr(serde_json::json!({
+            "ok": false,
+            "log": [format!("ERROR: helper config unreadable: {config_path}")],
+        })),
+    }
+    })
+}
+
+/// GPU name + driver for the diagnostics log. The PowerShell
+/// spawn is hidden (CREATE_NO_WINDOW via new_cmd) — Dart
+/// cannot request that flag, so this probe lives here instead
+/// of flashing a console from Dart. Returns the spawn pid/mode
+/// for the log line.
+#[no_mangle]
+pub extern "C" fn uc_gpu_info(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_gpu_info", move || {
+    let script = "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name) driver=$($_.DriverVersion)\" }";
+    let spawned = new_cmd("powershell")
+        .context("diagnostic: GPU probe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    match spawned {
+        Ok(child) => {
+            let pid = child.id();
+            match child.wait_with_output() {
+                Ok(out) => {
+                    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    json_ptr(serde_json::json!({
+                        "ok": out.status.success() && !lines.is_empty(),
+                        "lines": lines,
+                        "exit_code": out.status.code(),
+                        "pid": pid,
+                        "mode": SPAWN_HIDDEN,
+                    }))
+                }
+                Err(e) => json_ptr(serde_json::json!({
+                    "ok": false, "lines": [], "exit_code": null,
+                    "pid": pid, "mode": SPAWN_HIDDEN, "error": e.to_string(),
+                })),
+            }
+        }
+        Err(e) => json_ptr(serde_json::json!({
+            "ok": false, "lines": [], "exit_code": null,
+            "pid": null, "mode": SPAWN_HIDDEN, "error": e.to_string(),
+        })),
+    }
+    })
+}
+
+/// Real Downloads folder (SHGetKnownFolderPath on Windows) —
+/// no reg.exe spawn from Dart, which cannot request
+/// CREATE_NO_WINDOW.
+#[no_mangle]
+pub extern "C" fn uc_downloads_dir(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_downloads_dir", move || {
+    json_ptr(serde_json::json!({
+        "path": downloads_dir().to_string_lossy(),
+    }))
     })
 }
 
@@ -5606,19 +6356,19 @@ mod tests {
         assert_eq!(fingerprint_version("junk"), None);
         let mut st = UpdateState { installed_fingerprint: fp.clone(), ..Default::default() };
         // Same version, same asset: up to date. Re-uploaded asset: patch.
-        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false), "up_to_date");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false, 1_000_000), "up_to_date");
         let patched = asset_fingerprint("UtilityCloset-Setup-v1.2.0.exe", 124, "2026-12-18T00:00:00Z", "sha256:def");
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false, 1_000_000), "patch_available");
         // A pre-1.2.6 dismissal never blocks an automatic update.
         st.dismissed_fingerprint = patched.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false, 1_000_000), "patch_available");
         let newer = asset_fingerprint("UtilityCloset-Setup-v1.2.1.exe", 125, "2026-12-19T00:00:00Z", "sha256:ghi");
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false, 1_000_000), "available");
         st.dismissed_fingerprint = newer.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false, 1_000_000), "available");
         // Never downgrade; numeric version compare.
-        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, false), "older");
-        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st, false), "available");
+        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, false, 1_000_000), "older");
+        assert_eq!(update_decision("1.9.0", "1.10.0", "UtilityCloset-Setup-v1.10.0.exe|9|t|sha256:z", &st, false, 1_000_000), "available");
     }
 
     #[test]
@@ -5660,34 +6410,181 @@ mod tests {
     }
 
     #[test]
-    fn update_bat_silent_install_relaunch_and_manual_fallback() {
-        let bat = build_update_bat(
-            r"C:\Temp\UtilityCloset-Setup-v1.2.6.exe", true,
-            r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe",
-            "1.2.6", true);
-        // Silent, but waited on: a bare GUI-exe invocation would
-        // return at once and proof/relaunch would race the install.
-        assert!(bat.contains("start /wait \"\" \"C:\\Temp\\UtilityCloset-Setup-v1.2.6.exe\" /S"), "{bat}");
-        // Backup before install, rollback on failure, marker proof.
-        assert!(bat.contains("robocopy \"%INSTDIR%\" \"%BACKUP%\""), "{bat}");
-        assert!(bat.contains(":rollback"), "{bat}");
-        assert!(bat.contains("robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR"), "{bat}");
-        assert!(bat.contains("version.txt"), "{bat}");
-        assert!(bat.contains("if not \"%NEWVER%\"==\"1.2.6\" goto rollback"), "{bat}");
-        // Installer rc=0 but marker empty / unchanged / wrong
-        // version: roll back, never relaunch the unproven build.
-        assert!(bat.contains("if \"%NEWMARK%\"==\"\" goto rollback"), "{bat}");
-        assert!(bat.contains("if \"%NEWMARK%\"==\"%OLDMARK%\" goto rollback"), "{bat}");
-        assert!(!bat.contains("unproven"), "{bat}");
-        assert!(bat.contains("awaiting first-launch proof"), "{bat}");
-        // Fingerprint is never recorded by the helper.
-        assert!(!bat.contains("update-state.json"), "{bat}");
-        // Tray-hidden state preserved on relaunch.
-        assert!(bat.contains("utility_closet_flutter.exe\" --tray"), "{bat}");
-        let manual = build_update_bat(r"C:\Temp\setup.exe", false, r"C:\app.exe", "1.2.6", false);
-        assert!(manual.contains("start /wait \"\" \"C:\\Temp\\setup.exe\""), "{manual}");
-        assert!(!manual.contains(" /S"), "{manual}");
-        assert!(!manual.contains("--tray"), "{manual}");
+    fn native_helper_proof_config_and_copy() {
+        // Proof matrix: rc=0 alone never proves a landing —
+        // marker must be non-empty, changed, and at the version.
+        assert!(install_proven(Some(0), true, "1.2.6 a", "1.2.6 b", "1.2.6"));
+        assert!(!install_proven(Some(0), true, "1.2.6 a", "1.2.6 a", "1.2.6"));
+        assert!(!install_proven(Some(0), true, "1.2.6 a", "", "1.2.6"));
+        assert!(!install_proven(Some(0), true, "1.2.6 a", "1.2.5 b", "1.2.6"));
+        assert!(!install_proven(Some(1), true, "1.2.6 a", "1.2.6 b", "1.2.6"));
+        assert!(!install_proven(None, true, "1.2.6 a", "1.2.6 b", "1.2.6"));
+        assert!(!install_proven(Some(0), false, "1.2.6 a", "1.2.6 b", "1.2.6"));
+        // Config: instdir derived from the running exe, never
+        // hardcoded Program Files; round-trips through JSON.
+        let cfg = helper_config(
+            "update",
+            r"C:\Temp\UtilityCloset-Setup-v1.2.6.exe",
+            true,
+            "1.2.6",
+            r"C:\Program Files (x86)\UtilityCloset\utility_closet_flutter.exe",
+            r"C:\backup\rollback",
+            true,
+        );
+        assert_eq!(cfg.instdir, r"C:\Program Files (x86)\UtilityCloset");
+        assert!(cfg.silent && cfg.relaunch_tray);
+        assert_eq!(cfg.wait_pid, std::process::id());
+        let back: HelperConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.mode, "update");
+        assert_eq!(back.instdir, cfg.instdir);
+        // Copy + mirror: mirror removes stale files, refuses
+        // unsafe destinations.
+        let base = std::env::temp_dir()
+            .join(format!("uc-helper-test-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("data")).unwrap();
+        std::fs::write(src.join("utility_closet_flutter.exe"), b"exe").unwrap();
+        std::fs::write(src.join("data").join("x.txt"), b"x").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("stale.txt"), b"stale").unwrap();
+        mirror_dir(&src, &dst).unwrap();
+        assert!(dst.join("utility_closet_flutter.exe").exists());
+        assert!(dst.join("data").join("x.txt").exists());
+        assert!(!dst.join("stale.txt").exists());
+        assert!(mirror_dir(&src, &src).is_err());
+        assert!(mirror_dir(&src, std::path::Path::new("")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_helper_installs_proves_and_rolls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir()
+            .join(format!("uc-helper-run-{}", std::process::id()));
+        let instdir = base.join("install");
+        std::fs::create_dir_all(&instdir).unwrap();
+        std::fs::write(instdir.join("utility_closet_flutter.exe"), b"old").unwrap();
+        std::fs::write(instdir.join("version.txt"), "1.2.6 old").unwrap();
+        // Fake silent installer: lands the new marker.
+        let installer = base.join("setup.sh");
+        std::fs::write(
+            &installer,
+            format!(
+                "#!/bin/sh\nprintf '1.2.6 new' > '{}/version.txt'\n",
+                instdir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let mut cfg = helper_config(
+            "update",
+            &installer.to_string_lossy(),
+            true,
+            "1.2.6",
+            &instdir.join("utility_closet_flutter.exe").to_string_lossy(),
+            &base.join("rollback").to_string_lossy(),
+            false,
+        );
+        cfg.result_path = base.join("update-result.txt").to_string_lossy().into_owned();
+        cfg.wait_pid = 0;
+        cfg.relaunch_exe = "/bin/true".into();
+        let r = run_update_helper(&cfg);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(r["installer_pid"].as_u64().unwrap_or(0) > 0);
+        assert!(std::fs::read_to_string(base.join("update-result.txt"))
+            .unwrap()
+            .contains("awaiting first-launch proof"));
+        // Backup kept until first-launch proof, holding the old build.
+        assert_eq!(
+            std::fs::read_to_string(base.join("rollback").join("version.txt")).unwrap(),
+            "1.2.6 old"
+        );
+        // Installer exits 0 but lands nothing: roll back.
+        std::fs::write(&installer, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(instdir.join("version.txt"), "1.2.6 new").unwrap();
+        let r = run_update_helper(&cfg);
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(
+            std::fs::read_to_string(instdir.join("version.txt")).unwrap(),
+            "1.2.6 new",
+            "backup at this point holds the proven build"
+        );
+        // Rollback mode restores the backup over the install.
+        std::fs::write(instdir.join("version.txt"), "1.2.6 crashed").unwrap();
+        cfg.mode = "rollback".into();
+        let r = run_update_helper(&cfg);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(
+            std::fs::read_to_string(instdir.join("version.txt")).unwrap(),
+            "1.2.6 new",
+            "backup holds the last proven build"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_block_expires_within_24h_per_fingerprint() {
+        let now = 1_000_000;
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let reuploaded = "UtilityCloset-Setup-v1.2.6.exe|3|t3|sha256:c";
+        let mut st = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            ..Default::default()
+        };
+        // Two failures stamp an expiry at most 24 h out.
+        count_failed(&mut st, patched, now);
+        assert_eq!(st.failed_blocked_until, 0);
+        count_failed(&mut st, patched, now);
+        assert_eq!(st.failed_count, 2);
+        assert_eq!(st.failed_blocked_until, now + FAILED_BLOCK_SECS);
+        assert!(FAILED_BLOCK_SECS <= 24 * 60 * 60);
+        // Live block: automatic paused, manual offered, and a
+        // re-uploaded build (new fingerprint) never blocked.
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false, now), "blocked_failed");
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true, now), "patch_available");
+        assert_eq!(update_decision("1.2.6", "1.2.6", reuploaded, &st, false, now), "patch_available");
+        // At expiry the same build is offered automatically
+        // again, and expire_failed_block clears the record so a
+        // further failure starts a fresh count.
+        let expiry = now + FAILED_BLOCK_SECS;
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false, expiry), "patch_available");
+        assert!(expire_failed_block(&mut st, expiry));
+        assert!(st.failed_fingerprint.is_empty());
+        assert_eq!(st.failed_count, 0);
+        assert_eq!(st.failed_blocked_until, 0);
+        // Legacy block (no expiry recorded, written by an older
+        // build): first check stamps a bounded expiry instead
+        // of leaving it permanent.
+        st.failed_fingerprint = patched.into();
+        st.failed_count = 2;
+        st.failed_blocked_until = 0;
+        assert!(expire_failed_block(&mut st, now));
+        assert_eq!(st.failed_blocked_until, now + FAILED_BLOCK_SECS);
+        assert!(!expire_failed_block(&mut st, now));
+        // A proven install clears the block, expiry included.
+        record_pending(&mut st, patched, "1.2.6", "notes", "1.2.6 old", "backup");
+        let (_, action) =
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 new", now);
+        assert_eq!(action, ReconcileAction::AwaitingProof);
+        assert!(prove_first_launch(&mut st, "1.2.6", "1.2.6 new"));
+        assert!(st.failed_fingerprint.is_empty());
+        assert_eq!(st.failed_blocked_until, 0);
+    }
+
+    #[test]
+    fn spawn_args_are_scrubbed_for_the_log() {
+        assert_eq!(scrub_spawn_arg("query"), "query");
+        assert_eq!(scrub_spawn_arg("token=abc123"), "token=<redacted>");
+        assert_eq!(scrub_spawn_arg("password: hunter2"), "password=<redacted>");
+        let unc = scrub_spawn_arg(r"\\NASBOX\share\printer");
+        assert!(!unc.contains("NASBOX"), "{unc}");
+        let url = scrub_spawn_arg("https://user:pass@example.com/x");
+        assert!(!url.contains("pass"), "{url}");
+        assert!(scrub_spawn_arg(&"x".repeat(500)).chars().count() <= 201);
     }
 
     #[test]
@@ -5699,22 +6596,22 @@ mod tests {
         // One failure: still auto-retried once.
         st.failed_fingerprint = patched.clone();
         st.failed_count = 1;
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false, 1_000_000), "patch_available");
         // Two failures: automatic retry stops, manual Check still
         // offers it (Reinstall bypasses the check entirely).
         st.failed_count = 2;
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false), "blocked_failed");
-        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, true), "patch_available");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, false, 1_000_000), "blocked_failed");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &patched, &st, true, 1_000_000), "patch_available");
         // A different (re-uploaded / newer) build is not blocked by
         // the old build's failures.
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false, 1_000_000), "available");
         st.failed_fingerprint = newer.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false), "blocked_failed");
-        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, true), "available");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, false, 1_000_000), "blocked_failed");
+        assert_eq!(update_decision("1.2.0", "1.2.1", &newer, &st, true, 1_000_000), "available");
         // Blocked never masks up-to-date / older.
         st.failed_fingerprint = fp.clone();
-        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false), "up_to_date");
-        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, false), "older");
+        assert_eq!(update_decision("1.2.0", "1.2.0", &fp, &st, false, 1_000_000), "up_to_date");
+        assert_eq!(update_decision("1.2.0", "1.1.7", &fp, &st, false, 1_000_000), "older");
     }
 
     #[test]
@@ -5735,7 +6632,7 @@ mod tests {
             assert_eq!(st.pending_attempts, 0);
             assert!(!st.pending_proven);
             let (changed, action) =
-                reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00");
+                reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00", 1_000_000);
             assert!(changed);
             assert_eq!(action, ReconcileAction::None);
             assert_eq!(st.failed_fingerprint, patched);
@@ -5746,8 +6643,8 @@ mod tests {
         }
         // Deterministic failure no longer retries automatically;
         // manual still can.
-        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false), "blocked_failed");
-        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true), "patch_available");
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false, 1_000_000), "blocked_failed");
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true, 1_000_000), "patch_available");
         // Newer version that never landed counts the same way.
         let mut st2 = UpdateState {
             installed_fingerprint: "UtilityCloset-Setup-v1.2.5.exe|1|t|sha256:a".into(),
@@ -5755,7 +6652,7 @@ mod tests {
         };
         record_pending(&mut st2, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
             "1.2.6", "", "1.2.5 x", "backup");
-        let (_, action) = reconcile_update_state(&mut st2, "1.2.5", "1.2.5 x");
+        let (_, action) = reconcile_update_state(&mut st2, "1.2.5", "1.2.5 x", 1_000_000);
         assert_eq!(action, ReconcileAction::None);
         assert_eq!(st2.failed_count, 1);
         assert!(st2.last_result.contains("did not take"));
@@ -5774,7 +6671,7 @@ mod tests {
         record_pending(&mut st, patched, "1.2.6", "notes",
             "1.2.6 2026-12-24 01:00", "backup");
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
         assert!(changed);
         assert_eq!(action, ReconcileAction::AwaitingProof);
         // Not recorded yet, changelog not armed: proof is still owed.
@@ -5789,7 +6686,7 @@ mod tests {
         assert_eq!(changelog_value(&st, "1.2.6")["version"], "1.2.6");
         // Later starts: proven pending is inert, never a crash.
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
         assert!(!changed);
         assert_eq!(action, ReconcileAction::None);
         assert!(!prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
@@ -5806,13 +6703,13 @@ mod tests {
             "1.2.6 2026-12-24 01:00", r"C:\backup\rollback");
         // First start of the landed build: attempt counted.
         let (_, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
         assert_eq!(action, ReconcileAction::AwaitingProof);
         // It crashed before proof; the next start rolls back to the
         // kept backup instead of running the bad build again, and
-        // the build is blocked from automatic reinstall.
+        // the build is paused from automatic reinstall for up to 24 hours.
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
         assert!(changed);
         assert_eq!(action, ReconcileAction::RollbackCrash {
             backup_path: r"C:\backup\rollback".into(),
@@ -5821,16 +6718,19 @@ mod tests {
         assert_eq!(st.failed_fingerprint, patched);
         assert_eq!(st.failed_count, 2);
         assert!(st.pending_fingerprint.is_empty());
-        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false), "blocked_failed");
-        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true), "patch_available");
-        // Rollback .bat restores the backup and relaunches old build.
-        let bat = build_rollback_bat(
-            r"C:\Program Files\UtilityCloset\utility_closet_flutter.exe",
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, false, 1_000_000), "blocked_failed");
+        assert_eq!(update_decision("1.2.6", "1.2.6", patched, &st, true, 1_000_000), "patch_available");
+        // Crash block also expires within 24 h, never permanent.
+        assert_eq!(st.failed_blocked_until, 1_000_000 + FAILED_BLOCK_SECS);
+        // Rollback helper config restores the backup and
+        // relaunches the old build, tray state preserved.
+        let cfg = helper_config(
+            "rollback", "", true, "1.2.6",
+            r"C:\Program Files (x86)\UtilityCloset\utility_closet_flutter.exe",
             r"C:\backup\rollback", true);
-        assert!(bat.contains(r#"set "BACKUP=C:\backup\rollback""#), "{bat}");
-        assert!(bat.contains("robocopy \"%BACKUP%\" \"%INSTDIR%\" /MIR"), "{bat}");
-        assert!(bat.contains("utility_closet_flutter.exe\" --tray"), "{bat}");
-        assert!(bat.contains("tasklist"), "{bat}");
+        assert_eq!(cfg.backup_path, r"C:\backup\rollback");
+        assert_eq!(cfg.instdir, r"C:\Program Files (x86)\UtilityCloset");
+        assert!(cfg.relaunch_tray);
     }
 
     #[test]
@@ -5847,7 +6747,7 @@ mod tests {
             "1.2.6", "", "1.2.6 2026-12-24 01:00", "backup");
         assert!(!pending_landed(&st, "1.2.6", "1.2.6 2026-12-24 01:00"));
         let (_, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00");
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00", 1_000_000);
         assert_eq!(action, ReconcileAction::None);
         assert_eq!(st.failed_count, 1);
         // A genuinely newer version running proves itself even if
@@ -5875,7 +6775,7 @@ mod tests {
             ..Default::default()
         };
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00");
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
         assert!(changed);
         assert_eq!(action, ReconcileAction::None);
         assert!(st.pending_proven);
@@ -6010,7 +6910,7 @@ mod tests {
             pending_notes: "n".into(), pending_old_marker: "m".into(),
             pending_attempts: 1, pending_proven: true,
             pending_backup_path: "bk".into(),
-            failed_fingerprint: "f|4".into(), failed_count: 2,
+            failed_fingerprint: "f|4".into(), failed_count: 2, failed_blocked_until: 12345,
             changelog_dismissed_fingerprint: "d".into(), last_result: "r".into() };
         assert!(save_update_state_to(&path, &st));
         let back = load_update_state_from(&path);
@@ -6022,6 +6922,7 @@ mod tests {
         assert!(back.pending_proven);
         assert_eq!(back.pending_backup_path, "bk");
         assert_eq!(back.failed_fingerprint, "f|4");
+        assert_eq!(back.failed_blocked_until, 12345);
         assert_eq!(back.failed_count, 2);
         // Legacy state files (pre-1.2.6 fields only) still parse.
         let legacy: UpdateState = serde_json::from_str(

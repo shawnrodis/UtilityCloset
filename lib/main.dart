@@ -130,31 +130,54 @@ void _sessionEnd(String reason) {
 
 /// GPU name + driver via WMI, fire-and-forget after startup:
 /// Flutter does not expose its rendering adapter, and display
-/// reports need the GPU. Failure logs the exit/error code.
+/// reports need the GPU. The PowerShell spawn lives in the Rust
+/// core (CREATE_NO_WINDOW) — a Dart-side powershell.exe spawn
+/// cannot request that flag and can flash a console. Failure
+/// logs the exit/error code; the spawn pid/mode are logged.
 Future<void> _logGpu() async {
   try {
-    final r = await Process.run('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      r'Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) driver=$($_.DriverVersion)" }',
-    ]);
-    final lines = r.stdout
-        .toString()
-        .split('\n')
-        .map((l) => l.trim())
-        .where((l) => l.isNotEmpty)
-        .toList();
-    if (r.exitCode == 0 && lines.isNotEmpty) {
+    final r = await RustBridge.gpuInfo();
+    final lines = (r['lines'] is List)
+        ? (r['lines'] as List).map((l) => l.toString()).toList()
+        : const <String>[];
+    // The Rust core already logged this spawn in full
+    // (pid/exe/args/flags/parent context).
+    if (r['ok'] == true && lines.isNotEmpty) {
       diag.log('gpu: ${lines.join('; ')}');
     } else {
-      diag.log('gpu: probe failed exit_code=${r.exitCode}');
+      diag.log('gpu: probe failed exit_code=${r['exit_code']}');
     }
   } catch (e) {
     diag.log('gpu: probe failed error=$e');
   }
   diag.flush();
 }
+
+/// CMD-origin instrumentation for Dart-side spawns (the Rust
+/// core logs its own spawns the same way): timestamp comes
+/// from the diagnostics log line itself; this records app,
+/// child pid, exe basename, redacted/sanitized args, creation
+/// flags, and parent context. Dart cannot request
+/// CREATE_NO_WINDOW, so Dart only spawns user-visible GUI
+/// targets (browser via rundll32, Explorer) — every console
+/// tool spawn lives in the Rust core, hidden. URL args are
+/// logged without their query (Send log's URL carries the log
+/// itself).
+void _spawnLog(String exe, List<String> args, int childPid, String context) {
+  String scrub(String a) {
+    var out = a;
+    final q = out.indexOf('?');
+    if (q > 0 && out.contains('://')) out = '${out.substring(0, q)}?<redacted>';
+    out = sanitizeLogLine(out);
+    return out.length > 200 ? '${out.substring(0, 200)}…' : out;
+  }
+
+  diag.log('spawn: app=UtilityCloset pid=$childPid exe=${p.basename(exe)} '
+      'args=${args.map(scrub).toList()} '
+      'flags=none(0x00000000) user-visible GUI '
+      'parent=UtilityCloset parent_pid=$pid context=$context');
+}
+
 final CrashThrottle _crashThrottle = CrashThrottle();
 
 File _diagnosticsFile() {
@@ -167,10 +190,24 @@ File _diagnosticsFile() {
       p.join(Directory.systemTemp.path, 'utilitycloset-diagnostics.log'));
 }
 
+/// Real Downloads folder: the Rust core's
+/// SHGetKnownFolderPath(FOLDERID_Downloads), so a redirected
+/// Downloads is honoured with no reg.exe spawn (a Dart spawn
+/// cannot request CREATE_NO_WINDOW and can flash a console).
+/// Falls back to the environment-based resolution if the core
+/// is unavailable.
+Directory _realDownloadsDir() {
+  try {
+    final path = RustBridge.downloadsDirSync();
+    if (path.isNotEmpty) return Directory(path);
+  } catch (_) {}
+  return resolveDownloadsDir();
+}
+
 void _initDiagnostics() {
   try {
     diag.init(_diagnosticsFile(), loggingEnabled: true);
-    RustBridge.setCrashContext(resolveDownloadsDir().path, diag.path);
+    RustBridge.setCrashContext(_realDownloadsDir().path, diag.path);
   } catch (_) {}
 }
 
@@ -184,7 +221,7 @@ void _reportCrash(String kind, Object error, StackTrace? stack) {
     }
     diag.flush();
     final file = writeCrashReport(
-      dir: resolveDownloadsDir(),
+      dir: _realDownloadsDir(),
       appName: 'UtilityCloset',
       version: appVersion,
       kind: kind,
@@ -225,6 +262,45 @@ void main(List<String> args) {
 }
 
 void _mainInner(List<String> args) {
+  // Native update/rollback helper: this process is a temp copy
+  // of the app spawned hidden (CREATE_NO_WINDOW, no batch file)
+  // to outlive the app while the installer replaces it. It must
+  // not claim the single instance, reconcile, or show UI — it
+  // runs the helper in the Rust core and exits. The relaunched
+  // app is a fresh process in the install folder.
+  final helperIdx = args.indexOf('--update-helper');
+  if (helperIdx >= 0 && helperIdx + 1 < args.length) {
+    final configPath = args[helperIdx + 1];
+    final helperSw = Stopwatch()..start();
+    diag.log('helper start: app=UtilityCloset pid=$pid '
+        'exe=${p.basename(Platform.resolvedExecutable)} '
+        'args=[--update-helper, ${p.basename(configPath)}] '
+        'flags=CREATE_NO_WINDOW(0x08000000) '
+        'parent=UtilityCloset context=update helper (native temp copy, no batch)');
+    diag.flush();
+    try {
+      final r = RustBridge.runUpdateHelperSync(configPath);
+      if (r['log'] is List) {
+        for (final line in r['log'] as List) {
+          diag.log('update helper: $line');
+        }
+      }
+      diag.log('helper exit: app=UtilityCloset pid=$pid code=0 '
+          'ok=${r['ok']} installer_pid=${r['installer_pid']} '
+          'relaunch_pid=${r['relaunch_pid']} '
+          'duration_ms=${helperSw.elapsedMilliseconds} '
+          'context=update helper');
+      _sessionEnd('update-helper');
+      exit(0);
+    } catch (e, st) {
+      diag.log('helper exit: app=UtilityCloset pid=$pid code=1 '
+          'error=$e duration_ms=${helperSw.elapsedMilliseconds} '
+          'context=update helper');
+      _reportCrash('update helper failure', e, st);
+      _sessionEnd('update-helper-failed');
+      exit(1);
+    }
+  }
   startMinimizedToTray = args.contains('--tray');
   diag.log('session start: Utility Closet v$appVersion pid=$pid '
       'on ${Platform.operatingSystem} '
@@ -255,7 +331,8 @@ void _mainInner(List<String> args) {
         relaunchTray: startMinimizedToTray);
     if (r['action'] == 'rollback' && r['spawned'] == true) {
       diag.log('update: landed build crashed before first-launch '
-          'proof; rollback helper spawned');
+          'proof; rollback helper spawned pid=${r['pid']} '
+          'mode=${r['mode']}');
       _sessionEnd('update-rollback');
       exit(0);
     }
@@ -887,21 +964,30 @@ class _ClosetHomeState extends State<ClosetHome>
         // was deferred by busy work.
         await _maybeInstall(manual: manual || _manualInstallPending);
       } else if (r['status'] == 'blocked_failed') {
-        // This exact build already failed to land twice: stop
-        // auto-retrying it every check. Manual Check and
-        // Reinstall / patch still install it (they bypass this
-        // block in the Rust decision / by not checking at all),
-        // and a re-uploaded build has a new fingerprint, so it
-        // is offered automatically again.
+        // This exact build already failed to land twice: pause
+        // auto-retrying it, but only until the block expires
+        // (at most 24 hours after it was set — never permanent).
+        // Manual Check and Reinstall / patch still install it
+        // now (they bypass this block in the Rust decision / by
+        // not checking at all), and a re-uploaded build has a
+        // new fingerprint, so it is never blocked by this.
         _updateFailures = 0;
         setState(() => _updateInfo = null);
-        _diag(
-            'Auto-update: v${r['version']} blocked after failed installs — use Reinstall / patch');
+        final untilEpoch = (r['failed_blocked_until'] as num?)?.toInt() ?? 0;
+        final until = untilEpoch > 0
+            ? DateTime.fromMillisecondsSinceEpoch(untilEpoch * 1000)
+            : null;
+        _diag(until != null
+            ? 'Auto-update: v${r['version']} paused after failed installs until ${_clock(until)} — Reinstall / patch tries now'
+            : 'Auto-update: v${r['version']} paused after failed installs (expires within 24 h) — Reinstall / patch tries now');
         final fp = (r['fingerprint'] ?? '').toString();
-        if (_lastBlockedFingerprint != fp) {
-          _lastBlockedFingerprint = fp;
+        final blockKey = '$fp@$untilEpoch';
+        if (_lastBlockedFingerprint != blockKey) {
+          _lastBlockedFingerprint = blockKey;
           _logLine(
-              'Update v${r['version']} failed to install before, so it will not auto-retry. Use Reinstall / patch to try again.');
+              'Update v${r['version']} failed to install before, so automatic retry is paused${until != null ? ' until $until' : ' for at most 24 hours'}. Use Reinstall / patch to try again now; a re-uploaded build is not blocked.');
+          diag.log('update blocked: fingerprint='
+              '${fingerprintShort(fp)} until_epoch=$untilEpoch');
         }
       } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
         _updateFailures = 0;
@@ -974,7 +1060,10 @@ class _ClosetHomeState extends State<ClosetHome>
         ? _updateFallbackPage
         : 'https://github.com/shawnrodis/UtilityCloset/releases/latest';
     try {
-      await Process.start('rundll32', ['url.dll,FileProtocolHandler', url]);
+      final proc = await Process.start(
+          'rundll32', ['url.dll,FileProtocolHandler', url]);
+      _spawnLog('rundll32', ['url.dll,FileProtocolHandler', url],
+          proc.pid, 'user action: open releases page in browser');
     } catch (_) {
       _diag('Open $url in your browser to update manually.');
     }
@@ -1001,6 +1090,8 @@ class _ClosetHomeState extends State<ClosetHome>
           version: (info['version'] ?? '').toString(),
           relaunchTray: !_windowVisible);
       if (launched['ok'] == true) {
+        _logLine('Update helper spawned pid=${launched['pid']} '
+            'mode=${launched['mode']}.');
         _sessionEnd('update-install');
         exit(0);
       }
@@ -1183,7 +1274,10 @@ class _ClosetHomeState extends State<ClosetHome>
           version: version,
           relaunchTray: !_windowVisible);
       if (launched['ok'] != true) throw StateError('Installer launch failed');
-      // The helper waits for exit, backs up the current install,
+      _logLine('Update helper spawned pid=${launched['pid']} '
+          'mode=${launched['mode']}.');
+      // The native helper (temp copy of this app, no batch
+      // file) waits for exit, backs up the current install,
       // installs silently (no interactive fallback), proves the
       // new build via its version marker, rolls back on any
       // failure (including exit 0 with an unproven marker), and
@@ -1309,13 +1403,15 @@ class _ClosetHomeState extends State<ClosetHome>
   // PNGs, mirroring File Namer AI.
   // Stable filenames, overwritten each run, in the Downloads folder.
 
-  Directory _downloadsDir() => resolveDownloadsDir();
+  Directory _downloadsDir() => _realDownloadsDir();
 
   Future<void> _openScreenshotFolder() async {
     final dir = _downloadsDir();
     try {
       await dir.create(recursive: true);
-      await Process.start('explorer.exe', [dir.path]);
+      final proc = await Process.start('explorer.exe', [dir.path]);
+      _spawnLog('explorer.exe', [dir.path], proc.pid,
+          'user action: open screenshot folder');
     } catch (e) {
       if (mounted) {
         setState(() => _shotStatus = 'Could not open folder: $e');
@@ -2731,9 +2827,35 @@ class _ClosetHomeState extends State<ClosetHome>
       Wrap(spacing: 8, runSpacing: 8, children: [
         FilledButton(
             onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: _log));
-              _logLine('Log copied to clipboard. Persistent log: '
-                  'utilitycloset-diagnostics.log in %APPDATA%\\UtilityCloset.');
+              // Newest ~24,000 characters of whole lines from
+              // the persistent diagnostics log (the in-app log
+              // is the fallback), sanitized, with a header —
+              // never the whole ~1 MB file. Read the clipboard
+              // back and log whether it matches.
+              try {
+                final source = diag.readAll();
+                final copy =
+                    buildCopyLog(source.isNotEmpty ? source : _log);
+                await Clipboard.setData(ClipboardData(text: copy.text));
+                String readback;
+                try {
+                  final back =
+                      await Clipboard.getData(Clipboard.kTextPlain);
+                  readback = back?.text == copy.text
+                      ? 'readback ok'
+                      : 'readback MISMATCH '
+                          '(${back?.text?.length ?? 0} chars read back)';
+                } catch (e) {
+                  readback = 'readback unavailable ($e)';
+                }
+                _logLine('Log copied to clipboard: newest '
+                    '${copy.copiedLines} of ${copy.totalLines} lines, '
+                    '${copy.text.length} chars, $readback. '
+                    'Persistent log: utilitycloset-diagnostics.log '
+                    'in %APPDATA%\\UtilityCloset.');
+              } catch (e) {
+                _logLine('ERROR: Copy Log failed: $e');
+              }
             },
             child: const Text('Copy Log')),
         FilledButton(
@@ -2744,8 +2866,10 @@ class _ClosetHomeState extends State<ClosetHome>
               // user's call. Nothing uploads from here.
               final url = sendLogIssueUrl(diag.readAll(), appVersion);
               try {
-                await Process.start(
+                final proc = await Process.start(
                     'rundll32', ['url.dll,FileProtocolHandler', url]);
+                _spawnLog('rundll32', ['url.dll,FileProtocolHandler', url],
+                    proc.pid, 'user action: Send log issue draft in browser');
                 _logLine('GitHub issue draft opened with the log '
                     'tail — review it there, then submit.');
               } catch (_) {

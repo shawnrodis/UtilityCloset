@@ -44,6 +44,23 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-28: Copy Log now copies the newest ~24,000
+characters of whole, sanitized log lines with a header saying
+how many of the total lines are included (and verifies the
+clipboard by reading it back), instead of the whole log. A
+build that fails to install twice now pauses automatic retry
+for at most 24 hours instead of being blocked permanently —
+the pause is per build, a re-uploaded build is never blocked,
+and a successful install clears it. The update/rollback
+helper is now a hidden native copy of the app itself instead
+of a batch file, background and diagnostic spawns (GPU probe,
+Downloads lookup included) run hidden with no console, and
+every console-capable spawn is logged with its pid, exe,
+redacted args, creation flags, and parent context so a stray
+console window can be traced to its source. SFC and DISM
+still open their own visible window, as before. Same v1.2.6,
+rebuilt in place.
+
 Patched 2026-12-27: diagnostics and crash reports. The Log page
 is now mirrored (redacted, rotating, always on) to
 %APPDATA%\UtilityCloset\utilitycloset-diagnostics.log, with
