@@ -1030,7 +1030,10 @@ class _ClosetHomeState extends State<ClosetHome>
       // so startup completion still proves it this launch.
       if (r['awaiting_proof'] == true) firstLaunchProofPending = true;
       diag.log('fleet: Utility Closet v$appVersion '
-          'fingerprint=${fingerprintShort((r['installed_fingerprint'] ?? '').toString())}');
+          'marker=${(r['installed_marker'] ?? '').toString()} '
+          'fingerprint=${fingerprintShort((r['installed_fingerprint'] ?? '').toString())} '
+          'autostart_shortcut=${r['autostart_shortcut']} '
+          'awaiting_proof=${r['awaiting_proof']}');
       final last = (r['last_result'] ?? '').toString();
       if (last.isNotEmpty) _logLine('Update: $last.');
       final helper = (r['helper_result'] ?? '').toString();

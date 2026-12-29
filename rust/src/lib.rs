@@ -779,59 +779,284 @@ fn run_logged(program: &str, args: &[&str]) -> (bool, Vec<String>) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Registry via the Win32 API — never a reg.exe child process.
+// Dec 28 2026: Defender quarantined Launching Reality as a
+// Trojan; an unsigned elevated exe spawning reg.exe for every
+// toggle/watcher tick is the same shape. All reads/writes go
+// through advapi32 directly (64-bit view, KEY_WOW64_64KEY, so
+// tray promotion addresses the keys Explorer reads). The
+// query helpers still return reg.exe-shaped text so every
+// existing parser and its tests are unchanged.
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+mod reg_native {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    pub type Hkey = *mut core::ffi::c_void;
+    const WOW64_64: u32 = 0x0100;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(h: Hkey, sub: *const u16, r: u32, class: *const u16,
+            opts: u32, access: u32, sa: *mut core::ffi::c_void,
+            out: *mut Hkey, disp: *mut u32) -> i32;
+        fn RegOpenKeyExW(h: Hkey, sub: *const u16, opts: u32, access: u32, out: *mut Hkey) -> i32;
+        fn RegCloseKey(h: Hkey) -> i32;
+        fn RegSetValueExW(h: Hkey, name: *const u16, r: u32, typ: u32, data: *const u8, len: u32) -> i32;
+        fn RegQueryValueExW(h: Hkey, name: *const u16, r: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+        fn RegDeleteValueW(h: Hkey, name: *const u16) -> i32;
+        fn RegDeleteTreeW(h: Hkey, sub: *const u16) -> i32;
+        fn RegEnumKeyExW(h: Hkey, i: u32, name: *mut u16, len: *mut u32, r: *mut u32,
+            class: *mut u16, clen: *mut u32, time: *mut u64) -> i32;
+        fn RegEnumValueW(h: Hkey, i: u32, name: *mut u16, len: *mut u32, r: *mut u32,
+            typ: *mut u32, data: *mut u8, dlen: *mut u32) -> i32;
+    }
+    fn wide(v: &str) -> Vec<u16> { OsStr::new(v).encode_wide().chain([0]).collect() }
+    pub fn split_key(key: &str) -> Option<(Hkey, String, &'static str)> {
+        let (hive, rest) = key.split_once('\\').unwrap_or((key, ""));
+        let (h, full): (usize, &'static str) = match hive.to_ascii_uppercase().as_str() {
+            "HKCU" | "HKEY_CURRENT_USER" => (0x8000_0001, "HKEY_CURRENT_USER"),
+            "HKLM" | "HKEY_LOCAL_MACHINE" => (0x8000_0002, "HKEY_LOCAL_MACHINE"),
+            "HKU" | "HKEY_USERS" => (0x8000_0003, "HKEY_USERS"),
+            "HKCR" | "HKEY_CLASSES_ROOT" => (0x8000_0000, "HKEY_CLASSES_ROOT"),
+            _ => return None,
+        };
+        Some((h as Hkey, rest.to_string(), full))
+    }
+    pub struct Key(pub Hkey);
+    impl Drop for Key { fn drop(&mut self) { unsafe { RegCloseKey(self.0); } } }
+    pub fn open(key: &str, write: bool, create: bool) -> Result<Key, i32> {
+        let (hive, sub, _) = split_key(key).ok_or(87)?;
+        let access = (if write { KEY_WRITE } else { KEY_READ }) | WOW64_64;
+        let mut out: Hkey = std::ptr::null_mut();
+        let rc = unsafe {
+            if create {
+                RegCreateKeyExW(hive, wide(&sub).as_ptr(), 0, std::ptr::null(),
+                    0, access, std::ptr::null_mut(), &mut out, std::ptr::null_mut())
+            } else {
+                RegOpenKeyExW(hive, wide(&sub).as_ptr(), 0, access, &mut out)
+            }
+        };
+        if rc == 0 { Ok(Key(out)) } else { Err(rc) }
+    }
+    pub fn set_value(key: &str, name: &str, typ: u32, data: &[u8]) -> Result<(), i32> {
+        let k = open(key, true, true)?;
+        let rc = unsafe { RegSetValueExW(k.0, wide(name).as_ptr(), 0, typ, data.as_ptr(), data.len() as u32) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+    pub fn query_value(key: &str, name: &str) -> Result<(u32, Vec<u8>), i32> {
+        let k = open(key, false, false)?;
+        query_value_h(&k, name)
+    }
+    pub fn query_value_h(k: &Key, name: &str) -> Result<(u32, Vec<u8>), i32> {
+        let mut typ = 0u32; let mut len = 0u32;
+        let rc = unsafe { RegQueryValueExW(k.0, wide(name).as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut len) };
+        if rc != 0 { return Err(rc); }
+        let mut buf = vec![0u8; len as usize];
+        let rc = unsafe { RegQueryValueExW(k.0, wide(name).as_ptr(), std::ptr::null_mut(), &mut typ, buf.as_mut_ptr(), &mut len) };
+        if rc != 0 { return Err(rc); }
+        buf.truncate(len as usize);
+        Ok((typ, buf))
+    }
+    pub fn delete_value(key: &str, name: &str) -> Result<(), i32> {
+        let k = open(key, true, false)?;
+        let rc = unsafe { RegDeleteValueW(k.0, wide(name).as_ptr()) };
+        if rc == 0 || rc == 2 { Ok(()) } else { Err(rc) }
+    }
+    pub fn delete_tree(key: &str) -> Result<(), i32> {
+        let (hive, sub, _) = split_key(key).ok_or(87)?;
+        // RegDeleteTreeW honours the 64-bit view via WOW64 flag
+        // encoded in access on open; delete through parent open.
+        let parent = if let Some((p, _)) = key.rsplit_once('\\') { p.to_string() } else { key.to_string() };
+        let leaf = key.rsplit('\\').next().unwrap_or("").to_string();
+        let _ = (hive, sub);
+        let k = open(&parent, true, false)?;
+        let rc = unsafe { RegDeleteTreeW(k.0, wide(&leaf).as_ptr()) };
+        if rc == 0 || rc == 2 { Ok(()) } else { Err(rc) }
+    }
+    pub fn subkeys(key: &str) -> Vec<String> {
+        let Ok(k) = open(key, false, false) else { return Vec::new() };
+        let mut out = Vec::new();
+        for i in 0..10000u32 {
+            let mut buf = vec![0u16; 512]; let mut len = 512u32;
+            let rc = unsafe { RegEnumKeyExW(k.0, i, buf.as_mut_ptr(), &mut len,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            if rc != 0 { break; }
+            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        out
+    }
+    pub fn values(key: &str) -> Vec<(String, u32, Vec<u8>)> {
+        let Ok(k) = open(key, false, false) else { return Vec::new() };
+        let mut out = Vec::new();
+        for i in 0..10000u32 {
+            let mut buf = vec![0u16; 1024]; let mut len = 1024u32;
+            let mut typ = 0u32; let mut dlen = 0u32;
+            let rc = unsafe { RegEnumValueW(k.0, i, buf.as_mut_ptr(), &mut len,
+                std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut dlen) };
+            if rc != 0 { break; }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if let Ok((t, data)) = query_value_h(&k, &name) { out.push((name, t, data)); }
+        }
+        out
+    }
+}
+
+fn reg_type_name(typ: u32) -> &'static str {
+    match typ { 1 => "REG_SZ", 2 => "REG_EXPAND_SZ", 3 => "REG_BINARY",
+        4 => "REG_DWORD", 7 => "REG_MULTI_SZ", 11 => "REG_QWORD", _ => "REG_NONE" }
+}
+fn reg_data_text(typ: u32, data: &[u8]) -> String {
+    match typ {
+        1 | 2 => {
+            let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
+        }
+        4 if data.len() >= 4 => format!("0x{:x}", u32::from_le_bytes([data[0], data[1], data[2], data[3]])),
+        11 if data.len() >= 8 => format!("0x{:x}", u64::from_le_bytes(data[..8].try_into().unwrap())),
+        _ => data.iter().map(|b| format!("{b:02X}")).collect(),
+    }
+}
+fn reg_full_path(key: &str) -> String {
+    let (hive, rest) = key.split_once('\\').unwrap_or((key, ""));
+    let full = match hive.to_ascii_uppercase().as_str() {
+        "HKCU" | "HKEY_CURRENT_USER" => "HKEY_CURRENT_USER",
+        "HKLM" | "HKEY_LOCAL_MACHINE" => "HKEY_LOCAL_MACHINE",
+        "HKU" | "HKEY_USERS" => "HKEY_USERS",
+        "HKCR" | "HKEY_CLASSES_ROOT" => "HKEY_CLASSES_ROOT",
+        _ => return key.to_string(),
+    };
+    if rest.is_empty() { full.to_string() } else { format!("{full}\\{rest}") }
+}
+/// reg.exe-shaped query text from the native API (parsers unchanged).
+fn reg_query_text(key: &str, name: Option<&str>, recursive: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let mut out = format!("\r\n{}\r\n", reg_full_path(key));
+        match name {
+            Some(n) => {
+                let (typ, data) = reg_native::query_value(key, n)
+                    .map_err(|rc| format!("registry query {key} value {n} failed (win32 {rc})"))?;
+                let label = if n.is_empty() { "(Default)" } else { n };
+                out.push_str(&format!("    {label}    {}    {}\r\n", reg_type_name(typ), reg_data_text(typ, &data)));
+            }
+            None => {
+                for (n, typ, data) in reg_native::values(key) {
+                    let label = if n.is_empty() { "(Default)" } else { &n };
+                    out.push_str(&format!("    {label}    {}    {}\r\n", reg_type_name(typ), reg_data_text(typ, &data)));
+                }
+                for sub in reg_native::subkeys(key) {
+                    let child = format!("{key}\\{sub}");
+                    if recursive {
+                        if let Ok(t) = reg_query_text(&child, None, true) { out.push_str(&t); }
+                    } else {
+                        out.push_str(&format!("\r\n{}\r\n", reg_full_path(&child)));
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+    #[cfg(not(windows))]
+    { let _ = (key, name, recursive); Err("registry unavailable on this OS".into()) }
+}
+
 fn reg_add(key: &str, name: &str, typ: &str, value: &str) -> bool {
     reg_add_err(key, name, typ, value).is_ok()
 }
 
 #[track_caller]
 fn reg_add_err(key: &str, name: &str, typ: &str, value: &str) -> Result<(), String> {
-    match new_cmd("reg")
-        .args(["add", key, "/v", name, "/t", typ, "/d", value, "/f"])
-        .output()
+    #[cfg(windows)]
     {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "reg add exited {}: {}",
-            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => Err(format!("reg add spawn failed: {e}")),
+        let (code, data): (u32, Vec<u8>) = match typ {
+            "REG_DWORD" => {
+                let v = value.trim().strip_prefix("0x")
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| value.trim().parse::<u32>().ok())
+                    .ok_or_else(|| format!("bad REG_DWORD value {value}"))?;
+                (4, v.to_le_bytes().to_vec())
+            }
+            "REG_EXPAND_SZ" => (2, value.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect()),
+            _ => (1, value.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect()),
+        };
+        return reg_native::set_value(key, name, code, &data).map_err(|rc| {
+            disk_log(&format!("registry write failed: key={key} value={name} win32={rc}"));
+            format!("registry write {key} value {name} failed (win32 {rc})")
+        });
     }
+    #[cfg(not(windows))]
+    { let _ = (key, name, typ, value); Err("registry unavailable on this OS".into()) }
 }
 
 #[track_caller]
 fn reg_add_default(key: &str, value: &str) -> bool {
-    matches!(
-        new_cmd("reg")
-            .args(["add", key, "/ve", "/t", "REG_SZ", "/d", value, "/f"])
-            .status(),
-        Ok(s) if s.success()
-    )
+    reg_add(key, "", "REG_SZ", value)
 }
 
 #[track_caller]
 fn reg_delete_key(key: &str) -> bool {
-    matches!(
-        new_cmd("reg").args(["delete", key, "/f"]).status(),
-        Ok(s) if s.success()
-    )
+    #[cfg(windows)]
+    { return reg_native::delete_tree(key).is_ok(); }
+    #[cfg(not(windows))]
+    { let _ = key; false }
+}
+
+fn reg_delete_value(key: &str, name: &str) -> bool {
+    #[cfg(windows)]
+    { return reg_native::delete_value(key, name).is_ok(); }
+    #[cfg(not(windows))]
+    { let _ = (key, name); false }
 }
 
 #[track_caller]
 fn reg_query(key: &str, name: &str) -> Result<String, String> {
-    let out = new_cmd("reg")
-        .args(["query", key, "/v", name])
-        .output()
-        .map_err(|e| format!("Failed to run reg: {e}"))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    reg_query_text(key, Some(name), false)
 }
 
-/// Last whitespace token of the `reg query` line mentioning `name`.
+/// Last whitespace token of the query line mentioning `name`.
 fn reg_value_last(key: &str, name: &str) -> Option<String> {
     let text = reg_query(key, name).ok()?;
     text.lines()
         .find(|l| l.contains(name))
         .and_then(|l| l.split_whitespace().last().map(|s| s.to_string()))
+}
+
+/// Native .reg export (display-layout fallback files) — the
+/// old path spawned `reg export` per key.
+fn reg_export(key: &str, target: &std::path::Path) -> bool {
+    fn section(key: &str, out: &mut String) {
+        out.push_str(&format!("\r\n[{}]\r\n", reg_full_path(key)));
+        #[cfg(windows)]
+        {
+            for (n, typ, data) in reg_native::values(key) {
+                let label = if n.is_empty() { "@".to_string() }
+                    else { format!("\"{}\"", n.replace('\\', "\\\\").replace('"', "\\\"")) };
+                match typ {
+                    1 => out.push_str(&format!("{label}=\"{}\"\r\n",
+                        reg_data_text(typ, &data).replace('\\', "\\\\").replace('"', "\\\""))),
+                    4 if data.len() >= 4 => out.push_str(&format!("{label}=dword:{:08x}\r\n",
+                        u32::from_le_bytes([data[0], data[1], data[2], data[3]]))),
+                    _ => {
+                        let hex: Vec<String> = data.iter().map(|b| format!("{b:02x}")).collect();
+                        out.push_str(&format!("{label}=hex({typ:x}):{}\r\n", hex.join(",")));
+                    }
+                }
+            }
+            for sub in reg_native::subkeys(key) {
+                section(&format!("{key}\\{sub}"), out);
+            }
+        }
+    }
+    let mut out = String::from("Windows Registry Editor Version 5.00\r\n");
+    section(key, &mut out);
+    // .reg v5 files are UTF-16LE with BOM.
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in out.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
+    std::fs::write(target, bytes).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,28 +1341,10 @@ pub fn backup_dir() -> PathBuf {
     static CACHED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
-            let mut docs: Option<PathBuf> = None;
-            if let Ok(out) = new_cmd("reg")
-                .args([
-                    "query",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
-                    "/v",
-                    "Personal",
-                ])
-                .output()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    if line.contains("Personal") {
-                        if let Some(v) = line.split("REG_SZ").nth(1) {
-                            let v = v.trim();
-                            if !v.is_empty() {
-                                docs = Some(PathBuf::from(v));
-                            }
-                        }
-                    }
-                }
-            }
+            let docs: Option<PathBuf> = reg_sz(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+                "Personal",
+            ).filter(|v| !v.trim().is_empty()).map(PathBuf::from);
             let base = docs.unwrap_or_else(|| {
                 let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
                 PathBuf::from(home).join("Documents")
@@ -1156,22 +1363,7 @@ fn backup_file_path() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn is_dark_mode() -> bool {
-    match new_cmd("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "/v",
-            "AppsUseLightTheme",
-        ])
-        .output()
-    {
-        Ok(o) => {
-            let t = String::from_utf8_lossy(&o.stdout);
-            t.lines()
-                .any(|l| l.contains("AppsUseLightTheme") && l.trim_end().ends_with("0x0"))
-        }
-        Err(_) => false,
-    }
+    reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") == Some(0)
 }
 
 /// Forced shutdown: HKCU\Control Panel\Desktop values that decide whether
@@ -1191,19 +1383,11 @@ fn is_forced_shutdown() -> bool {
 /// Shares keys with forced shutdown (which uses 2000), so callers
 /// re-read the other toggle after either one changes.
 fn is_instant_close_frozen() -> bool {
-    let out = new_cmd("reg")
-        .args(["query", DESKTOP_KEY, "/v", "HungAppTimeout"])
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .find(|l| l.contains("HungAppTimeout"))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|v| v.trim_start_matches("0x").parse::<u32>().ok().or_else(|| v.parse::<u32>().ok()))
-            .map(|ms| ms > 0 && ms <= 1000)
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    // HungAppTimeout is REG_SZ holding a decimal string.
+    reg_sz(DESKTOP_KEY, "HungAppTimeout")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|ms| ms > 0 && ms <= 1000)
+        .unwrap_or(false)
 }
 
 /// Windows welcome experience. Read switch is ScoobeSystemSettingEnabled:
@@ -1269,15 +1453,10 @@ const CLASSIC_MENU_KEY: &str =
 /// Explorer loading the shortened Windows 11 menu handler.
 fn is_classic_context_menu() -> bool {
     let key = format!("{CLASSIC_MENU_KEY}\\InprocServer32");
-    match new_cmd("reg").args(["query", &key, "/ve"]).output() {
-        Ok(o) if o.status.success() => {
-            let t = String::from_utf8_lossy(&o.stdout);
-            t.lines().any(|l| {
-                l.contains("REG_SZ") && l.split("REG_SZ").nth(1).map(|v| v.trim().is_empty()).unwrap_or(false)
-            })
-        }
-        _ => false,
-    }
+    reg_query_text(&key, Some(""), false)
+        .map(|t| t.lines().any(|l| l.contains("REG_SZ")
+            && l.split("REG_SZ").nth(1).map(|v| v.trim().is_empty()).unwrap_or(false)))
+        .unwrap_or(false)
 }
 
 /// Fresh installs (no config yet) default Start with Windows and
@@ -2077,9 +2256,7 @@ fn export_backup_vec(app_drives: &[DriveRow], app_printer_paths: &[String]) -> (
         ),
     ] {
         let target = dir.join(file);
-        let _ = new_cmd("reg")
-            .args(["export", key, &target.to_string_lossy(), "/y"])
-            .status();
+        let _ = reg_export(key, &target);
     }
     let doc = backup_doc(drives, printers, monitors, controllers);
     let path = backup_file_path();
@@ -2352,29 +2529,9 @@ fn apply_welcome_experience(on: bool) -> bool {
 /// view (/reg:64, supported since Windows 7) for tray
 /// query, add, and delete alike so counts and writes
 /// always address the same keys Explorer uses.
-fn tray_reg_args(args: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    out.push("/reg:64".to_string());
-    out
-}
-
-#[track_caller]
-fn tray_reg(args: &[&str]) -> LoggedCommand {
-    let mut cmd = new_cmd("reg");
-    cmd.args(tray_reg_args(args));
-    cmd
-}
-
 fn tray_reg_add_err(key: &str, name: &str, value: &str) -> Result<(), String> {
-    match tray_reg(&["add", key, "/v", name, "/t", "REG_DWORD", "/d", value, "/f"]).output() {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "reg add /reg:64 exited {}: {}",
-            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => Err(format!("reg add /reg:64 spawn failed: {e}")),
-    }
+    reg_add_err(key, name, "REG_DWORD", value)
+        .map_err(|e| format!("{e} (64-bit registry view)"))
 }
 
 fn tray_notify_base() -> String {
@@ -2388,8 +2545,7 @@ fn tray_notify_base() -> String {
     if !tray_entry_names(&hkcu).is_empty() {
         return hkcu;
     }
-    if let Ok(out) = tray_reg(&["query", "HKU"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
+    if let Ok(text) = reg_query_text("HKU", None, false) {
         let mut best: Option<(usize, String)> = None;
         for line in text.lines() {
             let t = line.trim();
@@ -2417,12 +2573,7 @@ fn tray_notify_base() -> String {
 /// a fresh icon has no value at all, which Windows treats as
 /// hidden in the overflow.
 fn tray_entry_names(base: &str) -> Vec<String> {
-    parse_tray_entry_names(
-        &tray_reg(&["query", base])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default(),
-    )
+    parse_tray_entry_names(&reg_query_text(base, None, false).unwrap_or_default())
 }
 
 fn parse_tray_entry_names(text: &str) -> Vec<String> {
@@ -2564,10 +2715,7 @@ fn parse_is_promoted_value(text: &str) -> Option<u32> {
 
 fn tray_entries(base: &str) -> Vec<TrayEntry> {
     let mut entries = parse_tray_entries(
-        &tray_reg(&["query", base, "/s"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default(),
+        &reg_query_text(base, None, true).unwrap_or_default(),
     );
     // Field verdict Dec 26/27: direct per-entry query showed
     // IsPromoted=0x1 immediately after write while the bulk
@@ -2577,22 +2725,15 @@ fn tray_entries(base: &str) -> Vec<TrayEntry> {
     // with a direct query and merge — absent only counts
     // when both agree.
     // Bounded + fail-soft (Dec 27 crash hardening): at most 64
-    // direct queries, each with a 2 s timeout on its own thread;
-    // a hung/failing reg.exe leaves the entry absent, never
-    // blocks or crashes the caller.
+    // direct queries. Native API now (no reg.exe child), so a
+    // query cannot hang a process spawn; failure leaves the
+    // entry absent, never blocks or crashes the caller.
     let mut direct = 0usize;
     for entry in entries.iter_mut().filter(|e| e.promoted.is_none()) {
         if direct >= 64 { break; }
         direct += 1;
         let key = format!(r"{base}\{}", entry.name);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let out = tray_reg(&["query", &key, "/v", "IsPromoted"]).output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            let _ = tx.send(out);
-        });
-        if let Ok(text) = rx.recv_timeout(Duration::from_secs(2)) {
+        if let Ok(text) = reg_query_text(&key, Some("IsPromoted"), false) {
             entry.promoted = parse_is_promoted_value(&text);
         }
     }
@@ -2630,7 +2771,7 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
     let total = before.len();
     let promoted_before = before.iter().filter(|e| e.is_promoted()).count();
     let mut log = vec![format!(
-        "Tray promotion: hive {base} (64-bit registry view, /reg:64), {promoted_before} of {total} promoted before apply (on={on})."
+        "Tray promotion: hive {base} (64-bit registry view, native API), {promoted_before} of {total} promoted before apply (on={on})."
     )];
     if before.is_empty() {
         log.push(format!(
@@ -2695,16 +2836,8 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
                 }
                 Some(None) => {
                     attempted += 1;
-                    match tray_reg(&["delete", &format!(r"{base}\{name}"), "/v", "IsPromoted", "/f"])
-                        .output()
-                    {
-                        Ok(o) if o.status.success() => {}
-                        Ok(o) => failed.push(format!(
-                            "{name}: reg delete /reg:64 exited {}: {}",
-                            o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-                            String::from_utf8_lossy(&o.stderr).trim()
-                        )),
-                        Err(err) => failed.push(format!("{name}: reg delete /reg:64 spawn failed: {err}")),
+                    if !reg_delete_value(&format!(r"{base}\{name}"), "IsPromoted") {
+                        failed.push(format!("{name}: registry delete IsPromoted failed (64-bit view)"));
                     }
                 }
                 // Never recorded (appeared while off): leave it.
@@ -2733,6 +2866,10 @@ fn apply_tray_promotion(on: bool, mode: TrayApplyMode) -> TrayApply {
         .map(|e| e.name.clone())
         .collect();
     let ok = tray_apply_ok(on, total_after, promoted_after, failed.len(), attempted);
+    disk_log(&format!(
+        "tray promotion audit: on={on} mode={} total={total_after} promoted={promoted_after} attempted={attempted} failed={} ok={ok}",
+        match mode { TrayApplyMode::Toggle => "toggle", TrayApplyMode::Watcher => "watcher" },
+        failed.len()));
     TrayApply { ok, log, total: total_after, promoted_after, unpromoted }
 }
 
@@ -2863,7 +3000,7 @@ fn apply_hide_shortcut_arrows(on: bool) -> bool {
     if on {
         reg_add(SHELL_ICONS_KEY, "29", "REG_SZ", BLANK_ICON) && is_hide_shortcut_arrows()
     } else {
-        let _ = new_cmd("reg").args(["delete", SHELL_ICONS_KEY, "/v", "29", "/f"]).output();
+        let _ = reg_delete_value(SHELL_ICONS_KEY, "29");
         !is_hide_shortcut_arrows()
     }
 }
@@ -3270,17 +3407,63 @@ fn current_exe_path() -> String {
     std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
 }
 fn start_command() -> String { format!("\"{}\" --tray", current_exe_path()) }
-fn is_start_with_windows() -> bool {
-    reg_sz(RUN_KEY, "UtilityCloset").map(|v| v.trim().trim_matches('"').to_lowercase().contains("--tray")).unwrap_or(false)
+/// Autostart is a Startup-folder shortcut, never the Run key
+/// (Dec 28 Defender hardening, same as Launching Reality):
+/// unsigned exe + Run persistence + registry child processes
+/// is the shape quarantined as a Trojan. The legacy Run value
+/// is deleted through the registry API on every apply.
+fn startup_shortcut_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(
+        r"Microsoft\Windows\Start Menu\Programs\Startup\Utility Closet.lnk"))
 }
-fn apply_start_with_windows(on: bool) -> bool {
-    if on {
-        reg_add(RUN_KEY, "UtilityCloset", "REG_SZ", &start_command())
-            && reg_sz(RUN_KEY, "UtilityCloset").as_deref() == Some(start_command().as_str())
-    } else {
-        let _ = new_cmd("reg").args(["delete", RUN_KEY, "/v", "UtilityCloset", "/f"]).output();
-        reg_sz(RUN_KEY, "UtilityCloset").is_none()
+fn is_start_with_windows() -> bool {
+    startup_shortcut_path().map(|p| p.exists()).unwrap_or(false)
+}
+#[cfg(windows)]
+fn write_startup_shortcut() -> bool {
+    use windows::core::{HSTRING, Interface};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let Some(lnk) = startup_shortcut_path() else { return false };
+    if let Some(parent) = lnk.parent() { let _ = std::fs::create_dir_all(parent); }
+    let exe = current_exe_path();
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(exe.as_str()))?;
+            link.SetArguments(&HSTRING::from("--tray"))?;
+            if let Some(dir) = PathBuf::from(&exe).parent() {
+                let _ = link.SetWorkingDirectory(&HSTRING::from(dir.to_string_lossy().as_ref()));
+            }
+            let persist: IPersistFile = link.cast()?;
+            persist.Save(&HSTRING::from(lnk.to_string_lossy().as_ref()), true)
+        })();
+        if hr.is_ok() { CoUninitialize(); }
+        match result {
+            Ok(()) => true,
+            Err(e) => { disk_log(&format!("autostart: Startup shortcut write failed: {e}")); false }
+        }
     }
+}
+#[cfg(not(windows))]
+fn write_startup_shortcut() -> bool { false }
+fn apply_start_with_windows(on: bool) -> bool {
+    // Migrate the legacy Run value away either way (API only).
+    let _ = reg_delete_value(RUN_KEY, "UtilityCloset");
+    let ok = if on {
+        write_startup_shortcut() && is_start_with_windows()
+    } else {
+        if let Some(lnk) = startup_shortcut_path() { let _ = std::fs::remove_file(lnk); }
+        !is_start_with_windows()
+    };
+    disk_log(&format!(
+        "autostart: apply on={on} ok={ok} shortcut={} legacy_run_removed=true",
+        is_start_with_windows()));
+    ok
 }
 fn apply_close_to_tray(on: bool) -> bool {
     CLOSE_TO_TRAY.store(on, std::sync::atomic::Ordering::SeqCst);
@@ -3856,10 +4039,13 @@ fn audit_annoyances_json(fallback: &serde_json::Value) -> serde_json::Value {
             else { "Classic-menu key absent (Windows 11 menu)".into() }),
     ]);
 
-    let run_val = reg_sz(RUN_KEY, "UtilityCloset");
+    let legacy_run = reg_sz(RUN_KEY, "UtilityCloset");
     let start_item = audit_item("start_with_windows", "Start with Windows (minimized to tray)", start_win, is_start_with_windows(), vec![
-        check("Run entry", is_start_with_windows() == start_win,
-            format!("HKCU Run UtilityCloset = {} (expected {})", run_val.as_deref().unwrap_or("missing"), if start_win { start_command() } else { "missing".into() })),
+        check("Startup shortcut", is_start_with_windows() == start_win,
+            format!("Startup shortcut {} (expected {}); legacy Run value {}",
+                if is_start_with_windows() { "present" } else { "missing" },
+                if start_win { "present" } else { "missing" },
+                legacy_run.as_deref().unwrap_or("absent"))),
         check("Tray icon", !start_win || TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
             if TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) { "Tray icon active".into() } else { "Tray icon not active this session".into() }),
     ]);
@@ -5052,6 +5238,10 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
             }
             Err(e) => {
                 log.push(format!("ERROR: installer spawn failed: {e}"));
+                if e.to_string().to_ascii_lowercase().contains("virus")
+                    || e.raw_os_error() == Some(225) {
+                    log.push("installer spawn blocked: quarantine-suspected (check Windows Security Protection history)".into());
+                }
                 None
             }
         };
@@ -5081,6 +5271,15 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
             log.push(format!(
                 "install not proven: rc={rc:?} exe_exists={exe_exists} marker {old_marker:?} -> {new_marker:?}; rolling back"
             ));
+            if !exe_exists {
+                // Installer ran (or was blocked) and the exe is
+                // gone: the Dec 28 2026 Defender quarantine shape.
+                // Name it so the log distinguishes quarantine
+                // from an ordinary failed install; the rollback
+                // below restores the previous build.
+                log.push("exe-missing after installer: quarantine-suspected (check Windows Security Protection history); restoring backup".into());
+                disk_log("exe-missing after installer: quarantine-suspected; restoring backup");
+            }
             if backup.join("utility_closet_flutter.exe").exists() {
                 match mirror_dir(&backup, &instdir) {
                     Ok(()) => log.push("rollback: backup restored over install folder".into()),
@@ -6097,10 +6296,21 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|t| t.trim().to_string())
         .unwrap_or_default();
+    disk_log(&format!(
+        "startup: UtilityCloset v{current} marker={:?} fingerprint={} awaiting_proof={} autostart_shortcut={} legacy_run={} tray_active={} log=%APPDATA%\\UtilityCloset\\utilitycloset.log",
+        installed_marker(),
+        if state.installed_fingerprint.is_empty() { "unknown".into() }
+            else { state.installed_fingerprint.chars().take(80).collect::<String>() },
+        !state.pending_fingerprint.is_empty() && !state.pending_proven && state.pending_attempts >= 1,
+        is_start_with_windows(),
+        reg_sz(RUN_KEY, "UtilityCloset").is_some(),
+        TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)));
     json_ptr(serde_json::json!({
         "changelog": changelog_value(&state, &current),
         "last_result": state.last_result,
         "helper_result": result_file,
+        "installed_marker": installed_marker(),
+        "autostart_shortcut": is_start_with_windows(),
         "installed_fingerprint": state.installed_fingerprint,
         "awaiting_proof": !state.pending_fingerprint.is_empty()
             && !state.pending_proven
@@ -6277,21 +6487,15 @@ mod tests {
     #[test]
 
     #[test]
-    fn tray_reg_args_force_64bit_view() {
-        assert_eq!(
-            tray_reg_args(&["query", r"HKCU\Control Panel\NotifyIconSettings", "/s"]),
-            vec!["query", r"HKCU\Control Panel\NotifyIconSettings", "/s", "/reg:64"]
-        );
-        assert_eq!(
-            tray_reg_args(&["add", "HKCU\\X", "/v", "IsPromoted", "/t", "REG_DWORD", "/d", "1", "/f"])
-                .last().map(|s| s.as_str()),
-            Some("/reg:64")
-        );
-        assert_eq!(
-            tray_reg_args(&["delete", "HKCU\\X", "/v", "IsPromoted", "/f"])
-                .last().map(|s| s.as_str()),
-            Some("/reg:64")
-        );
+    fn native_registry_query_text_shape() {
+        // Parsers consume reg.exe-shaped text; the native layer
+        // must keep producing it (header, typed value lines).
+        assert_eq!(reg_type_name(4), "REG_DWORD");
+        assert_eq!(reg_data_text(4, &1u32.to_le_bytes()), "0x1");
+        assert_eq!(reg_full_path(r"HKCU\Control Panel\NotifyIconSettings"),
+            r"HKEY_CURRENT_USER\Control Panel\NotifyIconSettings");
+        #[cfg(not(windows))]
+        assert!(reg_query_text(r"HKCU\X", Some("Y"), false).is_err());
     }
 
     #[test]

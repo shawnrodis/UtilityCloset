@@ -44,6 +44,23 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-28: Windows Security deleted the installed exe
+as a false positive (shortcut and uninstall entry remained),
+so the app no longer looks like the thing it was mistaken
+for. Every registry read/write — toggles, tray promotion and
+its watcher, backup .reg export — now goes through the
+Win32 registry API directly instead of spawning reg.exe;
+Start with Windows is a Startup-folder shortcut instead of a
+Run-key value (the old value is removed on apply); the exe,
+installer, and uninstaller carry real VERSIONINFO identity;
+and the installer keeps the previous exe until the new one
+is verified in place, restoring it if extraction is blocked.
+Logs gained startup version/marker/fingerprint/autostart
+state, tray-promotion audit counts, registry-write failures,
+and an exe-missing/quarantine-suspected line from the update
+helper, all in the bounded on-disk log. Same v1.2.6, rebuilt
+in place.
+
 Patched 2026-12-28: the Log page and the Rust panic log now
 share one file, %APPDATA%\UtilityCloset\utilitycloset.log,
 bounded at 1 MiB from both writers (the old

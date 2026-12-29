@@ -14,6 +14,15 @@
 !define APP_URL "https://github.com/shawnrodis/UtilityCloset"
 
 Name "${APP_NAME} ${APP_VERSION}"
+; VERSIONINFO so the unsigned installer/uninstaller at least
+; identify themselves (Defender false-positive hardening).
+VIProductVersion "1.2.6.0"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "${APP_PUBLISHER}"
 OutFile "UtilityCloset-Setup-v${APP_VERSION}.exe"
 InstallDir "$PROGRAMFILES\UtilityCloset"
 RequestExecutionLevel admin
@@ -40,7 +49,16 @@ SetCompressor /SOLID lzma
 Section "${APP_NAME}" SecApp
   SectionIn RO
   SetOutPath "$INSTDIR"
+  ; Keep the previous exe until the new one is verified in
+  ; place: if extraction is blocked/quarantined mid-install,
+  ; restore it instead of leaving no app behind.
+  IfFileExists "$INSTDIR\utility_closet_flutter.exe" 0 +2
+    CopyFiles /SILENT "$INSTDIR\utility_closet_flutter.exe" "$INSTDIR\utility_closet_flutter.exe.old"
   File /r "staging\*.*"
+  IfFileExists "$INSTDIR\utility_closet_flutter.exe" +3 0
+    IfFileExists "$INSTDIR\utility_closet_flutter.exe.old" 0 +2
+      CopyFiles /SILENT "$INSTDIR\utility_closet_flutter.exe.old" "$INSTDIR\utility_closet_flutter.exe"
+  Delete "$INSTDIR\utility_closet_flutter.exe.old"
   Delete "$INSTDIR\UtilityCloset.exe"
   ; Build marker the updater uses to prove a new build landed
   ; (version + compile date/time; a same-version patch changes it).
@@ -93,6 +111,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMSTARTUP\${APP_NAME}.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "UtilityCloset"
   Delete "$SMPROGRAMS\The Utility Closet\*.lnk"
   RMDir "$SMPROGRAMS\The Utility Closet"
   Delete "$DESKTOP\The Utility Closet.lnk"

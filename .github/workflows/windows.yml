@@ -63,6 +63,18 @@ jobs:
           # Window title: flutter create names the native window after the
           # project (utility_closet_flutter) — replace it with the app name,
           # otherwise the title bar / taskbar shows the project slug.
+          # VERSIONINFO identity (Defender hardening): the
+          # Flutter template Runner.rc carries placeholder
+          # company/product strings; stamp the real ones.
+          $rc = 'app/windows/runner/Runner.rc'
+          if (Test-Path $rc) {
+            $rcText = Get-Content $rc -Raw
+            $rcText = $rcText -replace '"CompanyName", "[^"]*"', '"CompanyName", "Shawn Rodis"'
+            $rcText = $rcText -replace '"FileDescription", "[^"]*"', '"FileDescription", "Utility Closet"'
+            $rcText = $rcText -replace '"ProductName", "[^"]*"', '"ProductName", "Utility Closet"'
+            $rcText = $rcText -replace '"LegalCopyright", "[^"]*"', '"LegalCopyright", "Shawn Rodis"'
+            Set-Content $rc -Value $rcText -NoNewline
+          }
           $mainCpp = 'app/windows/runner/main.cpp'
           if (Test-Path $mainCpp) {
             (Get-Content $mainCpp -Raw) -replace 'utility_closet_flutter', 'Utility Closet' | Set-Content $mainCpp
@@ -82,6 +94,13 @@ jobs:
           $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($exe))
           if ($text -notmatch 'level="requireAdministrator"') { throw "built exe manifest lacks requireAdministrator" }
           if ($text -match 'level="asInvoker"') { throw "built exe manifest still asInvoker" }
+          # VERSIONINFO present with real identity, and the
+          # Rust core must not spawn reg.exe (native registry
+          # API only — Defender hardening).
+          $uni = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($exe))
+          if ($uni -notmatch 'Utility Closet') { throw "built exe VERSIONINFO lacks product name" }
+          $dll = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes('rust/target/release/utility_closet_core.dll'))
+          if ($dll -match 'reg\.exe') { throw "core DLL still references reg.exe" }
       - name: Copy Rust core DLL into the Release folder
         run: |
           Copy-Item -Force rust/target/release/utility_closet_core.dll app/build/windows/x64/runner/Release/
