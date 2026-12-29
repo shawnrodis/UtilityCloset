@@ -3515,6 +3515,9 @@ fn watch_tray_json() -> serde_json::Value {
         return serde_json::json!({"ok": false, "promoted_now": 0, "total": 0, "promoted": 0,
             "log": log});
     }
+    disk_log(&format!(
+        "watcher tick: total={total} promoted={promoted} exe_exists={}",
+        std::path::Path::new(&current_exe_path()).exists()));
     let applied = apply_tray_promotion(true, TrayApplyMode::Watcher);
     let mut log = Vec::new();
     let total2 = applied.total;
@@ -3616,8 +3619,20 @@ mod tray_win {
     fn wide(s:&str)->Vec<u16>{ OsStr::new(s).encode_wide().chain([0]).collect() }
     const WM_TRAY:u32=0x8000+1;
     unsafe extern "system" fn subclass_proc(h:Hwnd,m:u32,w:usize,l:isize)->isize{
-        if should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst)){
-            ShowWindow(h,0); return 0;
+        // Close-path instrumentation (Dec 28 2026: exe vanished
+        // twice after pressing X): log every close decision
+        // with exe presence so the next reproduction is captured
+        // in the disk log, whatever removes it afterwards.
+        if m==0x0010 || (m==0x0112 && (w & 0xFFF0)==0xF060) {
+            let hide=should_hide_on_close(m,w,CLOSE_TO_TRAY.load(Ordering::SeqCst),TRAY_ACTIVE.load(Ordering::SeqCst));
+            disk_log(&format!(
+                "close: msg={m:#x} decision={} close_to_tray={} tray_active={} exe_exists={} pid={}",
+                if hide {"hide-to-tray"} else {"pass-through-quit"},
+                CLOSE_TO_TRAY.load(Ordering::SeqCst),
+                TRAY_ACTIVE.load(Ordering::SeqCst),
+                std::path::Path::new(&current_exe_path()).exists(),
+                std::process::id()));
+            if hide { ShowWindow(h,0); return 0; }
         }
         let orig=ORIG_WNDPROC.load(Ordering::SeqCst) as isize;
         // Never call a null proc: the old code installed the
@@ -3703,7 +3718,7 @@ mod tray_win {
                 SetForegroundWindow(h);
                 let cmd=TrackPopupMenu(menu,0x0100|0x0002,pt.x,pt.y,0,h,std::ptr::null());
                 DestroyMenu(menu);
-                if cmd==1{ show_main(); } else if cmd==2{ TRAY_EVENT.store(2,Ordering::SeqCst); }
+                disk_log(&format!("tray menu: cmd={cmd} exe_exists={}", std::path::Path::new(&current_exe_path()).exists())); if cmd==1{ show_main(); } else if cmd==2{ TRAY_EVENT.store(2,Ordering::SeqCst); }
                 PostMessageW(h,0,0,0);
             } else if ev==0x0202 || ev==0x0203 { // LBUTTONUP / DBLCLK
                 show_main();
@@ -5018,16 +5033,75 @@ fn mirror_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<(
         || dst.as_os_str().is_empty()
         || src == dst
         || dst.parent().is_none()
+        || !src.join("utility_closet_flutter.exe").exists()
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "mirror_dir refused an unsafe path",
+            "mirror_dir refused an unsafe path or a source with no exe",
         ));
     }
-    if dst.exists() {
-        std::fs::remove_dir_all(dst)?;
+    // Stage the full copy beside dst and verify the exe landed
+    // BEFORE touching dst. The old delete-then-copy left no app
+    // at all when the copy failed or the helper was killed
+    // mid-restore (exe gone, registry + shortcut left behind,
+    // Dec 28 2026 — twice after pressing X, no Defender entry).
+    let parent = dst.parent().unwrap();
+    let name = dst.file_name().map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "UtilityCloset".into());
+    let staging = parent.join(format!(".{name}.staging-{}", std::process::id()));
+    let previous = parent.join(format!(".{name}.previous-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&previous);
+    let staged = copy_dir_recursive(src, &staging)
+        .and_then(|()| {
+            if staging.join("utility_closet_flutter.exe").exists() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound,
+                    "staged restore has no exe"))
+            }
+        });
+    if let Err(e) = staged {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
     }
-    copy_dir_recursive(src, dst)
+    // Swap: dst -> previous, staging -> dst, verify, only then
+    // drop previous. Any failure restores previous.
+    let had_dst = dst.exists();
+    if had_dst {
+        if let Err(e) = std::fs::rename(dst, &previous) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    }
+    match std::fs::rename(&staging, dst) {
+        Ok(()) if dst.join("utility_closet_flutter.exe").exists() => {
+            let _ = std::fs::remove_dir_all(&previous);
+            Ok(())
+        }
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(dst);
+            if had_dst { let _ = std::fs::rename(&previous, dst); }
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound,
+                "restored install has no exe; previous restored"))
+        }
+        Err(e) => {
+            if had_dst && !dst.exists() {
+                let _ = std::fs::rename(&previous, dst);
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(e)
+        }
+    }
+}
+
+/// Back up the install folder for rollback: stage + verify +
+/// swap, never delete the old backup before the new one is
+/// proven. Err means DO NOT install — proceeding with no (or a
+/// partial) backup is how a failed install leaves no app.
+fn backup_install(instdir: &std::path::Path, backup: &std::path::Path)
+    -> std::io::Result<()> {
+    mirror_dir(instdir, backup)
 }
 
 /// Wait (bounded) for the app process to exit so its exe/DLLs
@@ -5190,9 +5264,26 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
             "crashed on first launch; rolled back to the previous build",
         );
         if backup.join("utility_closet_flutter.exe").exists() {
-            match mirror_dir(&backup, &instdir) {
-                Ok(()) => log.push("rollback: backup restored over install folder".into()),
-                Err(e) => log.push(format!("ERROR: rollback restore failed: {e}")),
+            let mut restored = false;
+            for attempt in 1..=3 {
+                match mirror_dir(&backup, &instdir) {
+                    Ok(()) => {
+                        log.push(format!(
+                            "rollback: backup restored (attempt {attempt}), exe verified present"));
+                        restored = true;
+                        break;
+                    }
+                    Err(e) => {
+                        log.push(format!(
+                            "ERROR: rollback restore attempt {attempt} failed: {e}"));
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
+            if !restored {
+                log.push(format!(
+                    "exe-missing after rollback: backup_exe=true instdir={}",
+                    cfg.instdir));
             }
         } else {
             log.push("rollback: no backup exe found; install folder left as is".into());
@@ -5201,10 +5292,26 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
     } else {
         let old_marker = marker_at(&instdir);
         if instdir.join("utility_closet_flutter.exe").exists() {
-            let _ = std::fs::remove_dir_all(&backup);
-            match copy_dir_recursive(&instdir, &backup) {
-                Ok(()) => log.push("backup: install folder copied to rollback backup".into()),
-                Err(e) => log.push(format!("ERROR: backup copy failed: {e}")),
+            match backup_install(&instdir, &backup) {
+                Ok(()) => log.push("backup: install folder staged, verified, swapped into rollback backup".into()),
+                Err(e) => {
+                    // No verified backup = no install. Relaunch
+                    // the untouched build instead of risking a
+                    // vanished exe with nothing to restore.
+                    log.push(format!(
+                        "ERROR: backup failed ({e}); install aborted, current build left untouched"));
+                    write_helper_result(cfg,
+                        "update aborted: rollback backup could not be verified; current build untouched");
+                    let relaunch_pid = relaunch_app(cfg, &mut log);
+                    for line in &log {
+                        disk_log(&format!("update helper: {line}"));
+                    }
+                    return serde_json::json!({
+                        "ok": false, "mode": cfg.mode,
+                        "installer_pid": installer_pid,
+                        "relaunch_pid": relaunch_pid, "log": log,
+                    });
+                }
             }
         }
         // Silent installs spawn hidden; the manual interactive
@@ -5272,18 +5379,39 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                 "install not proven: rc={rc:?} exe_exists={exe_exists} marker {old_marker:?} -> {new_marker:?}; rolling back"
             ));
             if !exe_exists {
-                // Installer ran (or was blocked) and the exe is
-                // gone: the Dec 28 2026 Defender quarantine shape.
-                // Name it so the log distinguishes quarantine
-                // from an ordinary failed install; the rollback
-                // below restores the previous build.
-                log.push("exe-missing after installer: quarantine-suspected (check Windows Security Protection history); restoring backup".into());
-                disk_log("exe-missing after installer: quarantine-suspected; restoring backup");
+                // Exe gone after the installer. Do not blame
+                // Defender without evidence (Dec 28 2026:
+                // Protection history had no Utility Closet
+                // entry; disappearance followed pressing X).
+                // Log the full updater state, then restore.
+                let line = format!(
+                    "exe-missing after installer: mode={} rc={rc:?} marker {old_marker:?} -> {new_marker:?} backup_exe={} instdir={}",
+                    cfg.mode,
+                    backup.join("utility_closet_flutter.exe").exists(),
+                    cfg.instdir);
+                log.push(line.clone());
+                disk_log(&line);
             }
-            if backup.join("utility_closet_flutter.exe").exists() {
+            // Watchdog restore: retry the atomic mirror until
+            // the exe is verifiably back (locked files clear).
+            for attempt in 1..=3 {
+                if instdir.join("utility_closet_flutter.exe").exists()
+                    && attempt > 1 { break; }
+                if !backup.join("utility_closet_flutter.exe").exists() {
+                    log.push("ERROR: rollback backup has no exe; cannot restore".into());
+                    break;
+                }
                 match mirror_dir(&backup, &instdir) {
-                    Ok(()) => log.push("rollback: backup restored over install folder".into()),
-                    Err(e) => log.push(format!("ERROR: rollback restore failed: {e}")),
+                    Ok(()) => {
+                        log.push(format!(
+                            "rollback: backup restored (attempt {attempt}), exe verified present"));
+                        break;
+                    }
+                    Err(e) => {
+                        log.push(format!(
+                            "ERROR: rollback restore attempt {attempt} failed: {e}"));
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
                 }
             }
         }
@@ -6783,6 +6911,19 @@ mod tests {
         assert!(!dst.join("stale.txt").exists());
         assert!(mirror_dir(&src, &src).is_err());
         assert!(mirror_dir(&src, std::path::Path::new("")).is_err());
+        // A source with no exe must never touch dst: the old
+        // delete-then-copy is how the exe vanished (Dec 28).
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(mirror_dir(&empty, &dst).is_err());
+        assert!(dst.join("utility_closet_flutter.exe").exists(),
+            "failed restore must leave the installed exe in place");
+        // Backup of a real install verifies; backup of a
+        // missing install fails so the helper aborts.
+        let bak = base.join("bak");
+        backup_install(&dst, &bak).unwrap();
+        assert!(bak.join("utility_closet_flutter.exe").exists());
+        assert!(backup_install(&empty, &base.join("bak2")).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

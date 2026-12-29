@@ -44,10 +44,23 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
-Patched 2026-12-28: Windows Security deleted the installed exe
-as a false positive (shortcut and uninstall entry remained),
-so the app no longer looks like the thing it was mistaken
-for. Every registry read/write — toggles, tray promotion and
+Patched 2026-12-28: the installed exe vanished twice after
+pressing X (shortcut and uninstall entry remained; Windows
+Security Protection history showed no Utility Closet entry,
+so it was not a quarantine). The update helper's rollback
+deleted the install folder before copying the backup back,
+and a failed backup copy did not stop the install — either
+failure left no app. Rollback and backup are now staged,
+verified (exe present), and swapped atomically, the install
+aborts if the backup cannot be verified, the helper retries
+the restore until the exe is verifiably back, and the
+installer never deletes its .old copy until the new exe is
+verified in place. The close path, tray menu, and watcher
+now log every step with exe presence, so a repeat is captured
+in the disk log. Same v1.2.6, rebuilt in place.
+
+Patched 2026-12-28: hardening against Windows Security false
+positives, so the app no longer looks like a trojan. Every registry read/write — toggles, tray promotion and
 its watcher, backup .reg export — now goes through the
 Win32 registry API directly instead of spawning reg.exe;
 Start with Windows is a Startup-folder shortcut instead of a
@@ -57,8 +70,8 @@ and the installer keeps the previous exe until the new one
 is verified in place, restoring it if extraction is blocked.
 Logs gained startup version/marker/fingerprint/autostart
 state, tray-promotion audit counts, registry-write failures,
-and an exe-missing/quarantine-suspected line from the update
-helper, all in the bounded on-disk log. Same v1.2.6, rebuilt
+and an exe-missing line from the update helper naming the
+full updater state, all in the bounded on-disk log. Same v1.2.6, rebuilt
 in place.
 
 Patched 2026-12-28: the Log page and the Rust panic log now

@@ -55,10 +55,16 @@ Section "${APP_NAME}" SecApp
   IfFileExists "$INSTDIR\utility_closet_flutter.exe" 0 +2
     CopyFiles /SILENT "$INSTDIR\utility_closet_flutter.exe" "$INSTDIR\utility_closet_flutter.exe.old"
   File /r "staging\*.*"
-  IfFileExists "$INSTDIR\utility_closet_flutter.exe" +3 0
-    IfFileExists "$INSTDIR\utility_closet_flutter.exe.old" 0 +2
+  ; Verify the new exe is really there before dropping .old.
+  ; If extraction left no exe, restore .old; if that copy
+  ; fails too, KEEP .old (never delete the last copy).
+  IfFileExists "$INSTDIR\utility_closet_flutter.exe" exe_ok 0
+    IfFileExists "$INSTDIR\utility_closet_flutter.exe.old" 0 exe_done
       CopyFiles /SILENT "$INSTDIR\utility_closet_flutter.exe.old" "$INSTDIR\utility_closet_flutter.exe"
-  Delete "$INSTDIR\utility_closet_flutter.exe.old"
+      IfFileExists "$INSTDIR\utility_closet_flutter.exe" exe_ok exe_done
+  exe_ok:
+    Delete "$INSTDIR\utility_closet_flutter.exe.old"
+  exe_done:
   Delete "$INSTDIR\UtilityCloset.exe"
   ; Build marker the updater uses to prove a new build landed
   ; (version + compile date/time; a same-version patch changes it).
