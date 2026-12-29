@@ -204,6 +204,10 @@ class RustBridge {
     return r['first'] == true;
   }
   static Future<Map<String, dynamic>> watchTray() => _isoNoArg('uc_watch_tray');
+  /// Write a sanitized diagnostics bundle into Downloads
+  /// (like a crash report) for upload. Returns {ok, name, log}.
+  static Future<Map<String, dynamic>> exportLogsDownloads() =>
+      _isoNoArg('uc_export_logs_downloads');
   static Future<Map<String, dynamic>> uninstallCopilot() =>
       _isoNoArg('uc_uninstall_copilot_app');
 

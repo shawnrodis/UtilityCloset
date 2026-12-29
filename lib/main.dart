@@ -3069,13 +3069,31 @@ class _ClosetHomeState extends State<ClosetHome>
               }
             },
             child: const Text('Send log')),
+        FilledButton(
+            onPressed: () async {
+              // Same shape as a crash report: a timestamped,
+              // sanitized bundle in the real Downloads folder,
+              // ready to upload. Nothing is sent automatically.
+              try {
+                final r = await RustBridge.exportLogsDownloads();
+                _logLines(r['log']);
+                if (r['ok'] == true) {
+                  _logLine('Upload this file from Downloads: '
+                      '${r['name']}');
+                }
+              } catch (e) {
+                _logLine('ERROR: Export logs to Downloads failed: $e');
+              }
+            },
+            child: const Text('Export logs to Downloads')),
       ]),
       const Padding(
         padding: EdgeInsets.only(top: 6),
         child: Text(
             'Send log opens a prefilled GitHub issue with the newest '
-            'log lines for you to review and submit — nothing is '
-            'sent automatically.',
+            'log lines for you to review and submit. Export logs '
+            'writes a diagnostics file to Downloads to upload. '
+            'Nothing is sent automatically.',
             style: TextStyle(fontSize: 12)),
       ),
       const SizedBox(height: 8),

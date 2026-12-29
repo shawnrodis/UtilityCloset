@@ -57,7 +57,11 @@ the restore until the exe is verifiably back, and the
 installer never deletes its .old copy until the new exe is
 verified in place. The close path, tray menu, and watcher
 now log every step with exe presence, so a repeat is captured
-in the disk log. Same v1.2.6, rebuilt in place.
+in the disk log — and, like a crash report, an exe-missing or
+close-path anomaly automatically writes a timestamped,
+sanitized diagnostics bundle into Downloads to upload (Log
+page also has Export logs to Downloads). Same v1.2.6,
+rebuilt in place.
 
 Patched 2026-12-28: hardening against Windows Security false
 positives, so the app no longer looks like a trojan. Every registry read/write — toggles, tray promotion and

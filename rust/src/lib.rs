@@ -619,6 +619,92 @@ fn write_crash_report(kind: &str, message: &str, backtrace: &str) -> Option<Path
     Some(path)
 }
 
+
+/// Diagnostic bundle to Downloads, like a crash report
+/// (Shawn, Dec 28 2026: "treat it like a crash"): on
+/// exe-missing / close-path anomaly / rollback failure, and
+/// on manual Export, write a timestamped, sanitized, bounded
+/// log copy into the real Downloads Known Folder (redirected
+/// D:\\Downloads honoured) so it can be uploaded as-is.
+/// Automatic bundles throttle: same reason once per 10 min,
+/// at most 5 per process. Manual export always writes.
+fn write_diagnostic_bundle(reason: &str, detail: &str, manual: bool)
+    -> Option<PathBuf> {
+    use std::io::Write;
+    static WRITTEN: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static LAST: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    if !manual {
+        let mut last = LAST.lock().ok()?;
+        if let Some((r, when)) = last.as_ref() {
+            if r == reason && when.elapsed() < Duration::from_secs(600) {
+                return None;
+            }
+        }
+        if WRITTEN.load(std::sync::atomic::Ordering::SeqCst) >= 5 {
+            return None;
+        }
+        *last = Some((reason.to_string(), std::time::Instant::now()));
+        WRITTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let (dir, log_file) = match CRASH_CONTEXT.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some((d, l)) => (d.clone(), l.clone()),
+            None => (downloads_dir(), fallback_log_path()),
+        },
+        Err(_) => (downloads_dir(), fallback_log_path()),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let safe_reason: String = reason.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut file = None;
+    let mut path = PathBuf::new();
+    for i in 1..=99 {
+        let name = if i == 1 {
+            format!("{CRASH_APP_NAME}-diagnostics-{stamp}-{safe_reason}.log")
+        } else {
+            format!("{CRASH_APP_NAME}-diagnostics-{stamp}-{safe_reason}-{i}.log")
+        };
+        path = dir.join(&name);
+        match std::fs::OpenOptions::new().write(true)
+            .create_new(true).open(&path) {
+            Ok(f) => { file = Some(f); break; }
+            Err(_) => continue,
+        }
+    }
+    let mut file = file?;
+    let state = load_update_state_from(&update_state_path());
+    let tail = crash_log_tail(&log_file);
+    let body = format!(
+        "{CRASH_APP_NAME} diagnostics bundle\n\
+         time: {}\nversion: {APP_VERSION}\nreason: {reason}\n\
+         detail: {detail}\n\
+         exe_exists: {}\nmarker: {}\n\
+         close_to_tray: {} tray_active: {}\n\
+         updater: installed_fp={} pending_fp={} pending_version={} \
+         failed_fp={} failed_count={} last_result={}\n\n\
+         recent log tail:\n{}\n",
+        chrono::Local::now().to_rfc3339(),
+        std::path::Path::new(&current_exe_path()).exists(),
+        installed_marker(),
+        CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst),
+        TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
+        state.installed_fingerprint, state.pending_fingerprint,
+        state.pending_version, state.failed_fingerprint,
+        state.failed_count, state.last_result,
+        if tail.trim().is_empty() { "(empty)" } else { tail.trim() },
+    );
+    file.write_all(redact_sensitive(&body).as_bytes()).ok()?;
+    disk_log(&format!(
+        "diagnostics bundle written to Downloads: {} (reason={reason})",
+        path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()));
+    Some(path)
+}
+
 fn install_panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -3518,6 +3604,10 @@ fn watch_tray_json() -> serde_json::Value {
     disk_log(&format!(
         "watcher tick: total={total} promoted={promoted} exe_exists={}",
         std::path::Path::new(&current_exe_path()).exists()));
+    if !std::path::Path::new(&current_exe_path()).exists() {
+        write_diagnostic_bundle("watcher-exe-missing",
+            "exe missing at watcher tick", false);
+    }
     let applied = apply_tray_promotion(true, TrayApplyMode::Watcher);
     let mut log = Vec::new();
     let total2 = applied.total;
@@ -3632,6 +3722,10 @@ mod tray_win {
                 TRAY_ACTIVE.load(Ordering::SeqCst),
                 std::path::Path::new(&current_exe_path()).exists(),
                 std::process::id()));
+            if !std::path::Path::new(&current_exe_path()).exists() {
+                write_diagnostic_bundle("close-exe-missing",
+                    "exe already missing when X was pressed", false);
+            }
             if hide { ShowWindow(h,0); return 0; }
         }
         let orig=ORIG_WNDPROC.load(Ordering::SeqCst) as isize;
@@ -5281,9 +5375,11 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                 }
             }
             if !restored {
-                log.push(format!(
+                let line = format!(
                     "exe-missing after rollback: backup_exe=true instdir={}",
-                    cfg.instdir));
+                    cfg.instdir);
+                log.push(line.clone());
+                write_diagnostic_bundle("exe-missing", &line, false);
             }
         } else {
             log.push("rollback: no backup exe found; install folder left as is".into());
@@ -5302,6 +5398,8 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                         "ERROR: backup failed ({e}); install aborted, current build left untouched"));
                     write_helper_result(cfg,
                         "update aborted: rollback backup could not be verified; current build untouched");
+                    write_diagnostic_bundle("backup-abort",
+                        &format!("backup failed: {e}"), false);
                     let relaunch_pid = relaunch_app(cfg, &mut log);
                     for line in &log {
                         disk_log(&format!("update helper: {line}"));
@@ -5391,6 +5489,7 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                     cfg.instdir);
                 log.push(line.clone());
                 disk_log(&line);
+                write_diagnostic_bundle("exe-missing", &line, false);
             }
             // Watchdog restore: retry the atomic mirror until
             // the exe is verifiably back (locked files clear).
@@ -6142,6 +6241,30 @@ pub extern "C" fn uc_tray_poll(_input: *const c_char) -> *mut c_char {
         "window_visible": tray_win::window_visible(),
         "foreground_fullscreen": tray_win::foreground_fullscreen(),
     }))
+    })
+}
+#[no_mangle]
+pub extern "C" fn uc_export_logs_downloads(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_export_logs_downloads", move || {
+    match write_diagnostic_bundle("manual-export",
+        "Export logs to Downloads pressed on the Log page", true) {
+        Some(path) => json_ptr(serde_json::json!({
+            "ok": true,
+            "path": path.to_string_lossy(),
+            "name": path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "log": [format!(
+                "Diagnostics exported to Downloads: {}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default())],
+        })),
+        None => json_ptr(serde_json::json!({
+            "ok": false,
+            "log": ["ERROR: could not write diagnostics to Downloads"],
+        })),
+    }
     })
 }
 #[no_mangle]
@@ -7335,6 +7458,28 @@ mod tests {
         assert!(!log.exists());
         assert_eq!(std::fs::read(&backup).unwrap().len(), 1024);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_bundle_lands_in_downloads_sanitized() {
+        let base = std::env::temp_dir()
+            .join(format!("uc-bundle-test-{}", std::process::id()));
+        let downloads = base.join("Downloads");
+        let log = base.join("utilitycloset.log");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(&log, "close: decision=hide-to-tray\n").unwrap();
+        set_crash_context(downloads.clone(), log);
+        let path = write_diagnostic_bundle(
+            "manual-export", "test", true).unwrap();
+        assert!(path.starts_with(&downloads));
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("UtilityCloset-diagnostics-")
+            && name.contains("manual-export"), "{name}");
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("reason: manual-export"));
+        assert!(body.contains("hide-to-tray"));
+        assert!(body.len() < 64 * 1024, "bounded bundle");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
