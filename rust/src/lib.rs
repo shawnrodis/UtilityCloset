@@ -1346,34 +1346,185 @@ fn network_shortcuts_dir() -> Option<PathBuf> {
 }
 
 /// Live network locations on this PC: (shortcut name, UNC target),
-/// resolved from the .lnk files in Network Shortcuts.
+/// resolved from the .lnk files in Network Shortcuts through
+/// IShellLinkW directly. This used to spawn PowerShell +
+/// WScript.Shell at every startup (one of four PowerShell
+/// spawns on the startup path); the native resolve is the
+/// same data with no child process.
 fn collect_network_locations() -> Vec<(String, String)> {
-    match run_ps(
-        "$dir = Join-Path $env:APPDATA 'Microsoft\\Windows\\Network Shortcuts'; \
-         Get-ChildItem $dir -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { \
-         $s = (New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName); \
-         [PSCustomObject]@{Name=$_.BaseName; Target=$s.TargetPath} } | ConvertTo-Json -Compress",
-    ) {
-        Ok(text) => {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                json_array(v)
-                    .iter()
-                    .filter_map(|item| {
-                        let name = json_str(item, "Name");
-                        let target = json_str(item, "Target");
-                        if name.is_empty() || !target.starts_with(r"\\") {
-                            None
-                        } else {
-                            Some((name, target))
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+    let Some(dir) = network_shortcuts_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut lnks: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .map(|x| x.to_string_lossy().eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+        })
+        .collect();
+    lnks.sort();
+    let mut out = Vec::new();
+    for lnk in lnks {
+        let name = lnk
+            .file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(target) = resolve_shortcut_target(&lnk) {
+            if target.starts_with(r"\\") {
+                out.push((name, target));
             }
         }
-        Err(_) => Vec::new(),
     }
+    out
+}
+
+/// Target path of a .lnk via IShellLinkW (UNC-priority, so a
+/// network shortcut reports its \\server\\share target, like
+/// WScript.Shell's TargetPath did). None off Windows / on any
+/// COM failure — a shortcut that cannot resolve is skipped,
+/// exactly as the PowerShell read skipped empty targets.
+#[cfg(windows)]
+fn resolve_shortcut_target(lnk: &std::path::Path) -> Option<String> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, IPersistFile,
+        STGM,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<String> {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                    .ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = lnk
+                .to_string_lossy()
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
+            let mut buf = vec![0u16; 1024];
+            // SLGP_UNCPRIORITY: report the UNC path, not a
+            // mapped-drive-letter form of the same target.
+            link.GetPath(&mut buf, std::ptr::null_mut(), 0x2)
+                .ok()?;
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end == 0 {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&buf[..end]))
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
+#[cfg(not(windows))]
+fn resolve_shortcut_target(_lnk: &std::path::Path) -> Option<String> {
+    None
+}
+
+/// Live session drive mappings: (letter, UNC path) from
+/// WNetGetConnectionW per letter — the same live-session view
+/// Get-SmbMapping gave, without a PowerShell spawn. A letter
+/// with no live connection (or an unavailable one) is simply
+/// absent; persistent mappings still arrive via the registry
+/// read below.
+#[cfg(windows)]
+fn live_mapped_drives() -> Vec<(String, String)> {
+    #[link(name = "mpr")]
+    extern "system" {
+        fn WNetGetConnectionW(
+            local: *const u16,
+            remote: *mut u16,
+            len: *mut u32,
+        ) -> u32;
+    }
+    let mut out = Vec::new();
+    for letter in b'A'..=b'Z' {
+        let local: Vec<u16> = vec![letter as u16, ':' as u16, 0];
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let mut rc = unsafe {
+            WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len)
+        };
+        if rc == 234 && len > buf.len() as u32 {
+            // ERROR_MORE_DATA: len now holds the needed size.
+            buf = vec![0u16; len as usize];
+            rc = unsafe {
+                WNetGetConnectionW(
+                    local.as_ptr(),
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+        }
+        if rc != 0 {
+            continue;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if end == 0 {
+            continue;
+        }
+        let remote = String::from_utf16_lossy(&buf[..end]);
+        if let Some(entry) =
+            mapped_drive_entry(&(letter as char).to_string(), &remote)
+        {
+            out.push(entry);
+        }
+    }
+    out
+}
+#[cfg(not(windows))]
+fn live_mapped_drives() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+/// Persistent drive mappings from HKCU\\Network (letter ->
+/// RemotePath), read through the native registry API. This is
+/// the same key the old PowerShell read enumerated.
+fn registry_mapped_drives() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for letter in reg_native::subkeys(r"HKCU\Network") {
+            if let Some(path) =
+                reg_sz(&format!(r"HKCU\Network\{letter}"), "RemotePath")
+            {
+                if let Some(entry) = mapped_drive_entry(&letter, &path) {
+                    out.push(entry);
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// One mapped-drive row candidate: a single letter and a UNC
+/// path, or nothing. Pure, so the filter is testable off
+/// Windows.
+fn mapped_drive_entry(letter: &str, remote: &str)
+    -> Option<(String, String)> {
+    let letter = normalized_letter(letter)?;
+    let remote = remote.trim();
+    if !remote.starts_with(r"\\") {
+        return None;
+    }
+    Some((letter, remote.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1785,52 +1936,27 @@ fn load_existing_vec(drives_in: &[DriveRow]) -> (Vec<DriveRow>, Vec<String>) {
     let mut drives: Vec<DriveRow> = drives_in.to_vec();
     let mut loaded_drives = 0usize;
     let mut confirmed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // The three reads below each spawn PowerShell and are
-    // independent, so run them concurrently; the merge order
-    // (live mappings, registry fallback, locations) is unchanged.
-    let (smb, network_reg, locations) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| {
-            run_ps("Get-SmbMapping | Select-Object LocalPath,RemotePath | ConvertTo-Json -Compress")
-        });
-        let b = scope.spawn(|| {
-            run_ps(
-                "Get-ChildItem 'HKCU:\\Network' -ErrorAction SilentlyContinue | Get-ItemProperty -ErrorAction SilentlyContinue | Select-Object @{N='Letter';E={$_.PSChildName}}, RemotePath | ConvertTo-Json -Compress",
-            )
-        });
-        let c = scope.spawn(collect_network_locations);
-        (
-            a.join().unwrap_or_else(|_| Err("mapped-drive read panicked".to_string())),
-            b.join().unwrap_or_else(|_| Err("registry drive read panicked".to_string())),
-            c.join().unwrap_or_default(),
-        )
-    });
-    match smb {
-        Ok(text) => {
-            if text.trim().is_empty() {
-                log.push("No live session mappings found (an elevated session sees only its own mappings).".to_string());
-            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                for item in json_array(v) {
-                    let letter = json_str(&item, "LocalPath").trim_end_matches(':').to_string();
-                    let path = json_str(&item, "RemotePath");
-                    if letter.is_empty() || path.is_empty() {
-                        continue;
-                    }
-                    confirmed.insert(normalized_letter(&letter).unwrap_or_else(|| letter.clone()));
-                    if let Some(row) = drives.iter_mut().find(|r| {
-                        !r.is_location()
-                            && normalized_letter(&r.label).as_deref() == Some(letter.as_str())
-                    }) {
-                        row.path = path;
-                    } else if drives.len() < MAX_DRIVES {
-                        drives.push(DriveRow::drive(letter, path));
-                    }
-                    loaded_drives += 1;
-                }
-            } else {
-                log.push("Could not read existing mapped drives.".to_string());
-            }
+    // Native reads (WNet + registry + IShellLink), no
+    // PowerShell spawns: startup used to launch three
+    // PowerShell processes here alone. Merge order (live
+    // mappings, registry fallback, locations) is unchanged.
+    let smb = live_mapped_drives();
+    let network_reg = registry_mapped_drives();
+    let locations = collect_network_locations();
+    if smb.is_empty() {
+        log.push("No live session mappings found (an elevated session sees only its own mappings).".to_string());
+    }
+    for (letter, path) in smb {
+        confirmed.insert(letter.clone());
+        if let Some(row) = drives.iter_mut().find(|r| {
+            !r.is_location()
+                && normalized_letter(&r.label).as_deref() == Some(letter.as_str())
+        }) {
+            row.path = path;
+        } else if drives.len() < MAX_DRIVES {
+            drives.push(DriveRow::drive(letter, path));
         }
-        Err(e) => log.push(format!("Failed to list existing mapped drives: {e}")),
+        loaded_drives += 1;
     }
     // Registry fallback — the actual fix for "0 drives" on a PC that
     // clearly has mapped drives. This app runs as Administrator, and
@@ -1842,31 +1968,20 @@ fn load_existing_vec(drives_in: &[DriveRow]) -> (Vec<DriveRow>, Vec<String>) {
     // value, and the same user's hive is readable from the elevated
     // process — so read those. Only letters SmbMapping didn't already
     // cover are added (live session wins if the two ever disagree).
-    if let Ok(text) = network_reg {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            for item in json_array(v) {
-                let Some(letter) = normalized_letter(&json_str(&item, "Letter")) else {
-                    continue;
-                };
-                let path = json_str(&item, "RemotePath");
-                if path.is_empty() {
-                    continue;
-                }
-                if confirmed.contains(&letter) {
-                    continue;
-                }
-                confirmed.insert(letter.clone());
-                if let Some(row) = drives.iter_mut().find(|r| {
-                    !r.is_location()
-                        && normalized_letter(&r.label).as_deref() == Some(letter.as_str())
-                }) {
-                    row.path = path;
-                    loaded_drives += 1;
-                } else if drives.len() < MAX_DRIVES {
-                    drives.push(DriveRow::drive(letter, path));
-                    loaded_drives += 1;
-                }
-            }
+    for (letter, path) in network_reg {
+        if confirmed.contains(&letter) {
+            continue;
+        }
+        confirmed.insert(letter.clone());
+        if let Some(row) = drives.iter_mut().find(|r| {
+            !r.is_location()
+                && normalized_letter(&r.label).as_deref() == Some(letter.as_str())
+        }) {
+            row.path = path;
+            loaded_drives += 1;
+        } else if drives.len() < MAX_DRIVES {
+            drives.push(DriveRow::drive(letter, path));
+            loaded_drives += 1;
         }
     }
     let mut loaded_locations = 0usize;
@@ -1897,6 +2012,113 @@ fn load_existing_vec(drives_in: &[DriveRow]) -> (Vec<DriveRow>, Vec<String>) {
 // ---------------------------------------------------------------------------
 
 fn refresh_printers_vec() -> (Vec<String>, Vec<String>) {
+    // EnumPrintersW (local + connections) is the native list
+    // Get-Printer reported; the PowerShell spawn it replaces
+    // ran at every startup. PowerShell remains only as a
+    // fallback if the spooler call itself fails.
+    match enum_printers() {
+        Some(printers) => {
+            let log = vec![format!(
+                "Found {} installed printer(s).",
+                printers.len()
+            )];
+            (printers, log)
+        }
+        None => refresh_printers_ps(),
+    }
+}
+
+/// Installed printer names via EnumPrintersW level 4 (name
+/// only). None when the spooler call fails, so the caller can
+/// fall back; an empty list is a real answer, not a failure.
+#[cfg(windows)]
+fn enum_printers() -> Option<Vec<String>> {
+    #[repr(C)]
+    struct PrinterInfo4 {
+        name: *mut u16,
+        server: *mut u16,
+        attributes: u32,
+    }
+    #[link(name = "winspool")]
+    extern "system" {
+        fn EnumPrintersW(
+            flags: u32,
+            name: *const u16,
+            level: u32,
+            buf: *mut u8,
+            buf_len: u32,
+            needed: *mut u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    // PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS: local
+    // printers plus this user's network connections, the set
+    // Get-Printer listed.
+    const FLAGS: u32 = 0x2 | 0x4;
+    unsafe {
+        let mut needed = 0u32;
+        let mut returned = 0u32;
+        EnumPrintersW(
+            FLAGS,
+            std::ptr::null(),
+            4,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+            &mut returned,
+        );
+        if needed == 0 {
+            // No printers (or spooler down with nothing to
+            // report): a real empty answer either way would
+            // hide a spooler failure, so only trust it when
+            // the sizing call also returned zero printers.
+            return if returned == 0 { Some(Vec::new()) } else { None };
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = EnumPrintersW(
+            FLAGS,
+            std::ptr::null(),
+            4,
+            buf.as_mut_ptr(),
+            needed,
+            &mut needed,
+            &mut returned,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let mut names = Vec::new();
+        for i in 0..returned as usize {
+            let info = &*(buf.as_ptr() as *const PrinterInfo4).add(i);
+            if info.name.is_null() {
+                continue;
+            }
+            let mut len = 0usize;
+            while *info.name.add(len) != 0 {
+                len += 1;
+            }
+            let name =
+                String::from_utf16_lossy(std::slice::from_raw_parts(
+                    info.name, len,
+                ));
+            let name = name.trim().to_string();
+            if !name.is_empty()
+                && !names.iter().any(|n: &String| {
+                    n.eq_ignore_ascii_case(&name)
+                })
+            {
+                names.push(name);
+            }
+        }
+        Some(names)
+    }
+}
+#[cfg(not(windows))]
+fn enum_printers() -> Option<Vec<String>> {
+    None
+}
+
+fn refresh_printers_ps() -> (Vec<String>, Vec<String>) {
     let out = new_cmd("powershell")
         .args(["-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"])
         .output();
@@ -8487,6 +8709,19 @@ mod tests {
             Some("\"C:\\Program Files\\UtilityCloset\\utility_closet_flutter.exe\" --tray")
         );
         assert_eq!(parse_reg_sz(text, "Missing"), None);
+    }
+
+    #[test]
+    fn mapped_drive_entry_filters() {
+        assert_eq!(
+            mapped_drive_entry("x", r"\\server\share"),
+            Some(("X".to_string(), r"\\server\share".to_string()))
+        );
+        assert_eq!(mapped_drive_entry("X:", r"\\server\share")
+            .map(|(l, _)| l), Some("X".to_string()));
+        assert_eq!(mapped_drive_entry("X", r"C:\local"), None);
+        assert_eq!(mapped_drive_entry("XY", r"\\server\share"), None);
+        assert_eq!(mapped_drive_entry("X", ""), None);
     }
 
     #[test]

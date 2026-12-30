@@ -799,14 +799,25 @@ class _ClosetHomeState extends State<ClosetHome>
       // queueing behind each other: toggle states, printer list,
       // and drive detection (config, then existing mappings).
       // Results are still applied and logged in the same order.
-      final statesF = RustBridge.getStates();
-      final printersF = RustBridge.refreshPrinters();
+      // Per-read timings land in the started line below, so a
+      // slow startup names which read was slow instead of
+      // only the total.
+      var statesMs = -1, printersMs = -1, drivesMs = -1;
+      final statesF = RustBridge.getStates().then((v) {
+        statesMs = startupSw.elapsedMilliseconds;
+        return v;
+      });
+      final printersF = RustBridge.refreshPrinters().then((v) {
+        printersMs = startupSw.elapsedMilliseconds;
+        return v;
+      });
       final drivesF = () async {
         final drivesRaw = await RustBridge.loadConfig();
         final drives = drivesRaw
             .map((e) => DriveRowData.fromJson(e as Map<String, dynamic>))
             .toList();
         final existing = await RustBridge.loadExisting(drives);
+        drivesMs = startupSw.elapsedMilliseconds;
         return (drives, existing);
       }();
       // ignore(): if one read fails first, the others must not
@@ -859,7 +870,9 @@ class _ClosetHomeState extends State<ClosetHome>
           '(${states['elevated'] == true ? 'elevated/Administrator' : 'NOT elevated'}; '
           '${_drives.length} drive/location row(s), '
           '${_printers.length} printer(s) detected; '
-          'startup reads ${startupSw.elapsedMilliseconds} ms).');
+          'startup reads ${startupSw.elapsedMilliseconds} ms '
+          'states_ms=$statesMs printers_ms=$printersMs '
+          'drives_ms=$drivesMs).');
       _logDisplay('startup');
       diag.flush();
       unawaited(_logGpu());
