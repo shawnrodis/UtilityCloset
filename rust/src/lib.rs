@@ -372,6 +372,7 @@ static CRASH_IN_HOOK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn set_crash_context(downloads: PathBuf, log_file: PathBuf) {
+    let _ = process_uptime_s();
     if let Ok(mut slot) = CRASH_CONTEXT.lock() {
         *slot = Some((downloads, log_file));
     }
@@ -510,6 +511,49 @@ fn redact_sensitive(text: &str) -> String {
     out
 }
 
+/// Process start, stamped on first FFI contact (crash-context
+/// registration / panic-hook install, both at startup) so
+/// health lines can name a real uptime.
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+
+fn process_uptime_s() -> u64 {
+    PROCESS_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+/// Error-ish lines in a log tail. Whole-word matched
+/// (underscores kept in words) so heartbeat fields like
+/// failed_count=0 do not count.
+fn count_recent_errors(tail: &str) -> usize {
+    tail.lines()
+        .filter(|l| {
+            l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|w| matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "error" | "failed" | "failure" | "failures"
+                        | "crash" | "crashed"))
+        })
+        .count()
+}
+
+/// One-line health summary, first line of shared logs
+/// (diagnostics bundle, crash report): app, version, OS,
+/// uptime, update state, recent error count.
+fn health_line(update_state: &str, tail: &str) -> String {
+    format!(
+        "health: app={CRASH_APP_NAME} version={APP_VERSION} \
+         os={} {} uptime_s={} update={} recent_errors={}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        process_uptime_s(),
+        update_state.replace(['\n', '\r'], " "),
+        count_recent_errors(tail),
+    )
+}
+
 fn crash_log_tail(log_file: &PathBuf) -> String {
     let Ok(text) = std::fs::read_to_string(log_file) else {
         return String::new();
@@ -579,8 +623,9 @@ fn write_crash_report(kind: &str, message: &str, backtrace: &str) -> Option<Path
     }
     let mut file = file?;
     let tail = crash_log_tail(&log_file);
+    let health = health_line("unknown (crash report)", &tail);
     let body = format!(
-        "{CRASH_APP_NAME} crash report\ntime: {}\nversion: {}\nos: {} {}\nkind: {kind}\nerror: {message}\n\nbacktrace:\n{}\n\nrecent log tail:\n{}\n",
+        "{health}\n{CRASH_APP_NAME} crash report\ntime: {}\nversion: {}\nos: {} {}\nkind: {kind}\nerror: {message}\n\nbacktrace:\n{}\n\nrecent log tail:\n{}\n",
         chrono::Local::now().to_rfc3339(),
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
@@ -678,8 +723,17 @@ fn write_diagnostic_bundle(reason: &str, detail: &str, manual: bool)
     let mut file = file?;
     let state = load_update_state_from(&update_state_path());
     let tail = crash_log_tail(&log_file);
+    let health = health_line(
+        &format!(
+            "failed_count={} pending_version={} last_result={}",
+            state.failed_count,
+            if state.pending_version.is_empty() { "none" } else { &state.pending_version },
+            if state.last_result.is_empty() { "none" } else { &state.last_result },
+        ),
+        &tail,
+    );
     let body = format!(
-        "{CRASH_APP_NAME} diagnostics bundle\n\
+        "{health}\n{CRASH_APP_NAME} diagnostics bundle\n\
          time: {}\nversion: {APP_VERSION}\nreason: {reason}\n\
          detail: {detail}\n\
          exe_exists: {}\nmarker: {}\n\
@@ -706,6 +760,7 @@ fn write_diagnostic_bundle(reason: &str, detail: &str, manual: bool)
 }
 
 fn install_panic_hook() {
+    let _ = process_uptime_s();
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let previous = std::panic::take_hook();
@@ -4427,6 +4482,59 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+/// Free bytes available to this user on the volume holding
+/// [path] (GetDiskFreeSpaceExW; the app is Windows-only).
+/// None when unknown — the preflight is warn-only and logs
+/// unknown rather than guessing.
+#[cfg(windows)]
+fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_available: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide()
+        .chain(std::iter::once(0)).collect();
+    let mut available: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut available,
+            std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if ok != 0 { Some(available) } else { None }
+}
+
+#[cfg(not(windows))]
+fn free_disk_bytes(_path: &std::path::Path) -> Option<u64> { None }
+
+/// Epoch seconds from an HTTP Date header (GitHub's answer:
+/// "Wed, 30 Dec 2026 18:30:32 GMT"), for clock-skew checks.
+fn parse_http_date_epoch(header: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(
+        header.trim(), "%a, %d %b %Y %H:%M:%S GMT")
+        .ok().map(|t| t.and_utc().timestamp())
+}
+
+/// Warn-only pre-update probe: free disk on the temp volume
+/// (installer download) and install volume (install +
+/// rollback backup), and local clock skew vs GitHub's Date
+/// header. Raw values only; Dart formats the warning line
+/// and the install proceeds regardless.
+fn update_preflight_value(github_date_epoch: Option<i64>) -> serde_json::Value {
+    let install_dir = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|d| d.to_path_buf()));
+    serde_json::json!({
+        "temp_free_bytes": free_disk_bytes(&std::env::temp_dir()),
+        "install_free_bytes": install_dir.as_deref().and_then(free_disk_bytes),
+        "github_date_epoch": github_date_epoch,
+        "clock_skew_s": github_date_epoch.map(|epoch| now_epoch() - epoch),
+    })
+}
+
 /// Clear the failed-install block entirely (proven install,
 /// hand-installed baseline, or expiry).
 fn clear_failed_block(state: &mut UpdateState) {
@@ -4775,10 +4883,13 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
     // "couldn't reach GitHub" alone cannot tell a 403 rate
     // limit from a DNS failure from a TLS error.
     let cache = read_catalog_cache();
-    let failed_with = |error: String| serde_json::json!({
+    // GitHub's Date header epoch rides every answer, for the
+    // warn-only clock-skew preflight before any install.
+    let failed_with = |error: String, github_date_epoch: Option<i64>| serde_json::json!({
         "available": false, "status": "check_failed", "error": error,
         "catalog_age_s": catalog_age_secs(&cache),
         "last_success_epoch": catalog_last_success(&cache),
+        "github_date_epoch": github_date_epoch,
     });
     // One client for the life of the process: periodic checks
     // reuse the TLS session instead of rebuilding it every time.
@@ -4792,7 +4903,7 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
             .ok()
     }) {
         Some(c) => c,
-        None => return failed_with("http client build failed".into()),
+        None => return failed_with("http client build failed".into(), None),
     };
     let mut req = client
         .get(format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest"))
@@ -4803,8 +4914,12 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         req = req.header(reqwest::header::IF_NONE_MATCH, etag);
     }
     let mut not_modified = false;
+    let mut github_date_epoch: Option<i64> = None;
     let v: serde_json::Value = match req.send() {
         Ok(r) if r.status().as_u16() == 304 => {
+            github_date_epoch = r.headers().get(reqwest::header::DATE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(parse_http_date_epoch);
             // Catalog confirmed current just now: refresh its
             // age, keep the ETag, reuse the cached release.
             not_modified = true;
@@ -4822,10 +4937,13 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
                 }
                 None => return failed_with(
                     "GitHub HTTP 304 without cache \
-                     catalog_state=unknown".into()),
+                     catalog_state=unknown".into(), github_date_epoch),
             }
         }
         Ok(r) if r.status().is_success() => {
+            github_date_epoch = r.headers().get(reqwest::header::DATE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(parse_http_date_epoch);
             let etag = r.headers().get(reqwest::header::ETAG)
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or_default().to_string();
@@ -4845,10 +4963,13 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
                     v
                 }
                 Err(e) => return failed_with(
-                    format!("bad release JSON: {e}")),
+                    format!("bad release JSON: {e}"), github_date_epoch),
             }
         }
         Ok(r) => {
+            let github_date_epoch = r.headers().get(reqwest::header::DATE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(parse_http_date_epoch);
             // No Retry-After / X-RateLimit-Reset means the
             // reset is unknown (a bare 403 may not even be a
             // rate limit): say so instead of implying a wait.
@@ -4866,22 +4987,22 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
             return failed_with(format!(
                 "GitHub HTTP {} catalog_state=unknown \
                  rate_limit_reset={reset}",
-                r.status().as_u16()));
+                r.status().as_u16()), github_date_epoch);
         }
         Err(e) => return failed_with(format!(
             "network error{}: {e} catalog_state=unknown",
             e.status().map(|s| format!(" HTTP {}", s.as_u16()))
-                .unwrap_or_default())),
+                .unwrap_or_default()), None),
     };
     if v["draft"].as_bool().unwrap_or(false)
         || v["prerelease"].as_bool().unwrap_or(false) {
         return failed_with(format!(
             "release {} is draft/prerelease, refused",
-            v["tag_name"].as_str().unwrap_or("?")));
+            v["tag_name"].as_str().unwrap_or("?")), github_date_epoch);
     }
     let tag = v["tag_name"].as_str().unwrap_or("").to_string();
     if tag.is_empty() {
-        return failed_with("release has no tag".into());
+        return failed_with("release has no tag".into(), github_date_epoch);
     }
     let version = tag.trim_start_matches('v').to_string();
     let want = expected_asset_name(&version);
@@ -4890,11 +5011,11 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         a.get("name").and_then(|n| n.as_str()).map(|n| n == want).unwrap_or(false)
     });
     let Some(a) = asset else {
-        return failed_with(format!("release {tag} has no {want} asset"));
+        return failed_with(format!("release {tag} has no {want} asset"), github_date_epoch);
     };
     let url = a.get("browser_download_url").and_then(|u| u.as_str()).unwrap_or("").to_string();
     if url.is_empty() {
-        return failed_with("asset has no download URL".into());
+        return failed_with("asset has no download URL".into(), github_date_epoch);
     }
     let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
     let updated_at = a.get("updated_at").and_then(|s| s.as_str()).unwrap_or("").to_string();
@@ -4958,6 +5079,7 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         "last_success_epoch":
             catalog_last_success(&read_catalog_cache()),
         "not_modified": not_modified,
+        "github_date_epoch": github_date_epoch,
     })
 }
 
@@ -6368,6 +6490,22 @@ pub extern "C" fn uc_check_update(input: *const c_char) -> *mut c_char {
 }
 
 #[no_mangle]
+/// Warn-only pre-update probe (free disk + clock skew vs
+/// GitHub's Date header). Dart logs the result and installs
+/// regardless; this never blocks an update.
+#[no_mangle]
+pub extern "C" fn uc_update_preflight(input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_update_preflight", move || {
+        let parsed = serde_json::from_str::<serde_json::Value>(
+            &cstr_to_string(input)).ok();
+        let epoch = parsed.as_ref()
+            .and_then(|v| v.get("github_date_epoch"))
+            .and_then(|x| x.as_i64());
+        json_ptr(update_preflight_value(epoch))
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn uc_open_backup_folder(_input: *const c_char) -> *mut c_char {
     ffi_guard_ptr("uc_open_backup_folder", move || {
     let dir = backup_dir();
@@ -7505,10 +7643,40 @@ mod tests {
         assert!(name.starts_with("UtilityCloset-diagnostics-")
             && name.contains("manual-export"), "{name}");
         let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.lines().next().unwrap_or("")
+            .starts_with("health: app=UtilityCloset version="),
+            "health summary first: {body}");
         assert!(body.contains("reason: manual-export"));
         assert!(body.contains("hide-to-tray"));
         assert!(body.len() < 64 * 1024, "bounded bundle");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn health_line_and_preflight_helpers() {
+        // GitHub Date header -> epoch (2026-12-30T18:30:32Z).
+        assert_eq!(
+            parse_http_date_epoch("Wed, 30 Dec 2026 18:30:32 GMT"),
+            Some(1798655432));
+        assert_eq!(parse_http_date_epoch("not a date"), None);
+        // Heartbeat fields do not count as errors.
+        assert_eq!(count_recent_errors(
+            "heartbeat failed_count=0\nERROR: download failed\nok\n"), 1);
+        let health = health_line("paused failed_count=2",
+            "ERROR: x failed\n");
+        assert!(health.starts_with(
+            "health: app=UtilityCloset version="), "{health}");
+        assert!(health.contains("update=paused failed_count=2"));
+        assert!(health.ends_with("recent_errors=1"));
+        assert!(!health.contains('\n'));
+        // Preflight is raw values; skew is local minus GitHub.
+        let v = update_preflight_value(Some(now_epoch() - 3600));
+        let skew = v["clock_skew_s"].as_i64().unwrap();
+        assert!((3595..=3605).contains(&skew), "{skew}");
+        assert!(v.get("temp_free_bytes").is_some());
+        assert!(v.get("install_free_bytes").is_some());
+        assert_eq!(update_preflight_value(None)["clock_skew_s"],
+            serde_json::Value::Null);
     }
 
     #[test]

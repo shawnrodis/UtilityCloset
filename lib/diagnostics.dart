@@ -196,6 +196,7 @@ File? writeCrashReport({
   StackTrace? stack,
   String logTail = '',
   DateTime? now,
+  String healthSummary = '',
 }) {
   try {
     final when = now ?? DateTime.now();
@@ -219,6 +220,16 @@ File? writeCrashReport({
         ? logTail.substring(logTail.length - 32768)
         : logTail;
     final body = StringBuffer()
+      ..writeln(healthSummary.isNotEmpty
+          ? sanitizeLogLine(healthSummary)
+          : healthSummaryLine(
+              version: version,
+              os: '${Platform.operatingSystem} '
+                  '${Platform.operatingSystemVersion}',
+              uptime: Duration.zero,
+              updateState: 'unknown',
+              recentErrors: countRecentErrors(tail),
+            ))
       ..writeln('$appName crash report')
       ..writeln('time: ${when.toIso8601String()}')
       ..writeln('version: $version')
@@ -435,13 +446,15 @@ String sanitizeLogLine(String line) {
 /// Prefilled new-issue URL carrying the tail of [log]. The
 /// encoded URL never exceeds 6000 characters — safe for every
 /// browser/handler in the chain, still dozens of log lines.
-String sendLogIssueUrl(String log, String version) {
+String sendLogIssueUrl(String log, String version,
+    {String healthSummary = ''}) {
   const maxUrl = 6000;
   final base = 'https://github.com/shawnrodis/UtilityCloset/issues/new'
       '?title=${Uri.encodeComponent('Log report (Utility Closet $version)')}'
       '&body=';
   String body(String tail, bool truncated) =>
       'What happened:\n\n\n---\n'
+      '${healthSummary.isEmpty ? '' : '${sanitizeLogLine(healthSummary)}\n'}'
       'Utility Closet $version\n'
       'OS: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n\n'
       'Diagnostics log${truncated ? ' (newest lines only — Copy Log grabs the newest ~24,000 characters)' : ''}:\n'
@@ -497,21 +510,33 @@ const int copyLogMaxChars = 24000;
   String log, {
   DateTime? now,
   int maxChars = copyLogMaxChars,
+  String healthSummary = '',
 }) {
   final when = now ?? DateTime.now();
   final trimmed = log.trimRight();
   final lines = trimmed.isEmpty
       ? const <String>[]
       : trimmed.split('\n').map(sanitizeLogLine).toList();
+  final health =
+      healthSummary.isEmpty ? '' : sanitizeLogLine(healthSummary);
   String header(int n) =>
       'Utility Closet diagnostics (copied ${when.toIso8601String()}, '
       'newest $n of ${lines.length} lines)';
   if (lines.isEmpty) {
-    return (text: '${header(0)}\n(log is empty)', copiedLines: 0, totalLines: 0);
+    return (
+      text: '${health.isEmpty ? '' : '$health\n'}${header(0)}\n(log is empty)',
+      copiedLines: 0,
+      totalLines: 0
+    );
   }
-  // Reserve room for the header (its length depends on the
-  // counts, so budget against the widest it can get).
-  final budget = maxChars - header(lines.length).length - 1;
+  // Reserve room for the health line + header (the header
+  // length depends on the counts, so budget against the
+  // widest it can get). The health line is first and is
+  // never the part trimmed away.
+  final budget = maxChars -
+      header(lines.length).length -
+      1 -
+      (health.isEmpty ? 0 : health.length + 1);
   final kept = <String>[];
   var used = 0;
   for (var i = lines.length - 1; i >= 0; i--) {
@@ -526,7 +551,8 @@ const int copyLogMaxChars = 24000;
     kept.add('…$cut');
   }
   return (
-    text: '${header(kept.length)}\n${kept.join('\n')}',
+    text: '${health.isEmpty ? '' : '$health\n'}'
+        '${header(kept.length)}\n${kept.join('\n')}',
     copiedLines: kept.length,
     totalLines: lines.length,
   );
@@ -541,4 +567,148 @@ String fingerprintShort(String fp) {
   final digest = parts[3].replaceFirst('sha256:', '');
   final short = digest.length > 12 ? digest.substring(0, 12) : digest;
   return '${parts[0]}@${parts[2]} digest=$short';
+}
+
+// --- Health summary, update preflight, UI stall watchdog ---
+//
+// Instrumentation added 2026-12-30: a one-line health summary
+// first in copied/shared logs, a warn-only pre-update
+// free-disk + clock-skew check, and a deduped UI stall
+// watchdog. All pure decision/format helpers here; main.dart
+// wires them to the Log page, the updater, and a UI-isolate
+// timer, and the Rust core supplies free-disk bytes and the
+// GitHub Date header epoch.
+
+String _flatField(String value, int maxChars) {
+  final flat = value.replaceAll(_flatNewlines, ' ').trim();
+  return flat.length > maxChars ? flat.substring(0, maxChars) : flat;
+}
+
+/// One-line health summary, first line of every copied/shared
+/// log (Copy Log, Send log, Export bundle, crash report) so
+/// the reader knows the app, build, OS, session age, update
+/// state, and recent error load before reading any log lines.
+String healthSummaryLine({
+  required String version,
+  required String os,
+  required Duration uptime,
+  required String updateState,
+  required int recentErrors,
+  String app = 'UtilityCloset',
+}) =>
+    'health: app=${_flatField(app, 40)} '
+    'version=${_flatField(version, 24)} '
+    'os=${_flatField(os, 80)} '
+    'uptime_s=${uptime.inSeconds} '
+    'update=${_flatField(updateState, 80)} '
+    'recent_errors=$recentErrors';
+
+final RegExp _recentErrorRe =
+    RegExp(r'\b(error|failed|failure|failures|crash|crashed)\b',
+        caseSensitive: false);
+
+/// Error-ish lines among the newest [maxLines] lines.
+/// Word-boundary matched, so heartbeat fields like
+/// failed_count=0 do not count.
+int countRecentErrors(String log, {int maxLines = 200}) {
+  final lines = log.trimRight().split('\n');
+  final recent =
+      lines.length <= maxLines ? lines : lines.sublist(lines.length - maxLines);
+  return recent.where((l) => _recentErrorRe.hasMatch(l)).length;
+}
+
+/// Epoch seconds from an HTTP Date header (GitHub's answer),
+/// or null when missing/unparseable. HttpDate.parse handles
+/// the IMF-fixdate GitHub sends.
+int? parseHttpDateEpoch(String? header) {
+  if (header == null || header.trim().isEmpty) return null;
+  try {
+    return HttpDate.parse(header.trim()).millisecondsSinceEpoch ~/ 1000;
+  } catch (_) {
+    return null;
+  }
+}
+
+String _fmtBytes(int? bytes) {
+  if (bytes == null) return 'unknown';
+  if (bytes >= 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)}GiB';
+  }
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(0)}MiB';
+}
+
+/// Warn-only pre-update check, logged before a download /
+/// install and never blocking it: free disk on the temp
+/// volume (installer download) and the install volume
+/// (install + rollback backup), and local clock skew vs
+/// GitHub's Date header (a skewed clock breaks TLS and
+/// update timestamps, but the install still proceeds).
+/// Low disk warns below 4x the asset + 64 MiB (128 MiB when
+/// the asset size is unknown); skew warns past 120 s.
+String updatePreflightLine({
+  int? tempFreeBytes,
+  int? installFreeBytes,
+  int assetSize = 0,
+  int? clockSkewSeconds,
+}) {
+  final needed =
+      assetSize > 0 ? assetSize * 4 + 64 * 1024 * 1024 : 128 * 1024 * 1024;
+  final warnings = <String>[
+    if (tempFreeBytes != null && tempFreeBytes < needed)
+      'low temp disk (${_fmtBytes(tempFreeBytes)} free, '
+          'want ~${_fmtBytes(needed)})',
+    if (installFreeBytes != null && installFreeBytes < needed)
+      'low install disk (${_fmtBytes(installFreeBytes)} free, '
+          'want ~${_fmtBytes(needed)})',
+    if (clockSkewSeconds != null && clockSkewSeconds.abs() > 120)
+      'clock skew ${clockSkewSeconds}s vs GitHub '
+          '(check the system clock)',
+  ];
+  return '${warnings.isEmpty ? '' : 'WARNING: '}'
+      'update preflight (warn-only, install proceeds): '
+      'temp_free=${_fmtBytes(tempFreeBytes)} '
+      'install_free=${_fmtBytes(installFreeBytes)} '
+      'asset_bytes=$assetSize '
+      'clock_skew_s=${clockSkewSeconds ?? 'unknown'} '
+      'warnings=${warnings.isEmpty ? 'none' : warnings.join('; ')}';
+}
+
+/// UI stall watchdog decision: a [tickInterval] timer on the
+/// UI isolate ticks late only when the isolate was blocked
+/// (or the machine slept). A gap past tick + [stallThreshold]
+/// is one stall; repeats inside [dedupeWindow] are counted,
+/// not re-logged, and the count rides the next logged stall.
+class StallWatchdog {
+  StallWatchdog({
+    this.tickInterval = const Duration(milliseconds: 500),
+    this.stallThreshold = const Duration(seconds: 2),
+    this.dedupeWindow = const Duration(seconds: 60),
+  });
+  final Duration tickInterval;
+  final Duration stallThreshold;
+  final Duration dedupeWindow;
+  int? _lastTickMs;
+  int? _lastLoggedMs;
+  int _suppressed = 0;
+
+  /// Returns (gapMs, suppressedSinceLastLog) when this tick
+  /// should be logged, else null.
+  (int, int)? tick(int nowMs) {
+    final last = _lastTickMs;
+    _lastTickMs = nowMs;
+    if (last == null) return null;
+    final gap = nowMs - last;
+    if (gap <= tickInterval.inMilliseconds + stallThreshold.inMilliseconds) {
+      return null;
+    }
+    final logged = _lastLoggedMs;
+    if (logged != null && nowMs - logged < dedupeWindow.inMilliseconds) {
+      _suppressed++;
+      return null;
+    }
+    _lastLoggedMs = nowMs;
+    final suppressed = _suppressed;
+    _suppressed = 0;
+    return (gap, suppressed);
+  }
 }

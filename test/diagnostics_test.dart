@@ -12,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   sendLogTests();
   copyLogTests();
+  instrumentationTests();
   fingerprintTests();
   group('trimLogToCap', () {
     test('content under the cap is unchanged', () {
@@ -298,6 +299,111 @@ void copyLogTests() {
       final huge = buildCopyLog('x' * 100000, now: now);
       expect(huge.text.length, lessThanOrEqualTo(copyLogMaxChars));
       expect(huge.copiedLines, 1);
+    });
+  });
+}
+
+
+void instrumentationTests() {
+  group('health summary', () {
+    test('one line with app/version/os/uptime/update/errors', () {
+      final line = healthSummaryLine(
+        version: '1.2.6',
+        os: 'windows "Windows 11" 10.0',
+        uptime: const Duration(seconds: 3661),
+        updateState: 'paused failed_count=2',
+        recentErrors: 3,
+      );
+      expect(line, startsWith('health: app=UtilityCloset version=1.2.6 '));
+      expect(line, contains('uptime_s=3661'));
+      expect(line, contains('update=paused failed_count=2'));
+      expect(line, endsWith('recent_errors=3'));
+      expect(line.contains('\n'), isFalse);
+    });
+
+    test('countRecentErrors is word-boundary, newest lines only', () {
+      final log = [
+        'heartbeat failed_count=0 update_failures=0',
+        'ERROR: download failed',
+        'update check failed (periodic)',
+        'all good',
+      ].join('\n');
+      expect(countRecentErrors(log), 2);
+      final many = List.generate(300, (i) => i < 250 ? 'ERROR old $i' : 'ok $i')
+          .join('\n');
+      expect(countRecentErrors(many), 150);
+    });
+
+    test('health is first in Copy Log and Send log, budget kept', () {
+      const health = 'health: app=UtilityCloset version=1.2.6 '
+          'os=windows uptime_s=5 update=on recent_errors=0';
+      final log = List.generate(2000, (i) => 'event number $i detail').join('\n');
+      final copy = buildCopyLog(log, healthSummary: health);
+      expect(copy.text.split('\n').first, health);
+      expect(copy.text.length, lessThanOrEqualTo(copyLogMaxChars));
+      final url = sendLogIssueUrl(log, '1.2.6', healthSummary: health);
+      expect(url.length, lessThanOrEqualTo(6000));
+      expect(Uri.decodeComponent(url), contains('$health\nUtility Closet'));
+    });
+  });
+
+  group('update preflight (warn-only)', () {
+    test('healthy values warn about nothing', () {
+      final line = updatePreflightLine(
+        tempFreeBytes: 50 * 1024 * 1024 * 1024,
+        installFreeBytes: 50 * 1024 * 1024 * 1024,
+        assetSize: 10 * 1024 * 1024,
+        clockSkewSeconds: 3,
+      );
+      expect(line, startsWith('update preflight (warn-only'));
+      expect(line, contains('warnings=none'));
+      expect(line, contains('clock_skew_s=3'));
+    });
+
+    test('low disk and skewed clock warn, unknowns do not', () {
+      final line = updatePreflightLine(
+        tempFreeBytes: 10 * 1024 * 1024,
+        assetSize: 10 * 1024 * 1024,
+        clockSkewSeconds: -3600,
+      );
+      expect(line, startsWith('WARNING: update preflight'));
+      expect(line, contains('low temp disk'));
+      expect(line, contains('clock skew -3600s'));
+      expect(line, contains('install_free=unknown'));
+      expect(updatePreflightLine(), contains('warnings=none'));
+    });
+
+    test('parses GitHub Date header', () {
+      expect(parseHttpDateEpoch('Wed, 30 Dec 2026 18:30:32 GMT'),
+          DateTime.utc(2026, 12, 30, 18, 30, 32).millisecondsSinceEpoch ~/ 1000);
+      expect(parseHttpDateEpoch(null), isNull);
+      expect(parseHttpDateEpoch('not a date'), isNull);
+    });
+  });
+
+  group('StallWatchdog', () {
+    test('logs >2s stall once, dedupes repeats with count', () {
+      final w = StallWatchdog();
+      expect(w.tick(0), isNull); // first tick arms
+      expect(w.tick(500), isNull);
+      expect(w.tick(1000), isNull);
+      // 3.5s gap: blocked >2s past the 500ms tick.
+      expect(w.tick(4500), (3500, 0));
+      // Repeat stall inside a minute: suppressed.
+      expect(w.tick(8000), isNull);
+      expect(w.tick(500 + 8000), isNull);
+      // After the dedupe window the next stall logs with count.
+      expect(w.tick(8000 + 61000), (60500, 1));
+    });
+
+    test('normal jitter never logs', () {
+      final w = StallWatchdog();
+      var t = 0;
+      w.tick(t);
+      for (var i = 0; i < 20; i++) {
+        t += 700;
+        expect(w.tick(t), isNull);
+      }
     });
   });
 }

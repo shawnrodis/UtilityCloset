@@ -240,6 +240,7 @@ void _reportCrash(String kind, Object error, StackTrace? stack) {
       return;
     }
     diag.flush();
+    final tail = diag.tail();
     final file = writeCrashReport(
       dir: _realDownloadsDir(),
       appName: 'UtilityCloset',
@@ -247,7 +248,15 @@ void _reportCrash(String kind, Object error, StackTrace? stack) {
       kind: kind,
       error: error,
       stack: stack,
-      logTail: diag.tail(),
+      logTail: tail,
+      healthSummary: healthSummaryLine(
+        version: appVersion,
+        os: '${Platform.operatingSystem} '
+            '${Platform.operatingSystemVersion}',
+        uptime: DateTime.now().difference(_sessionStartedAt),
+        updateState: 'unknown (crash handler)',
+        recentErrors: countRecentErrors(tail),
+      ),
     );
     diag.log(file != null
         ? 'crash report written to Downloads: '
@@ -555,6 +564,8 @@ class _ClosetHomeState extends State<ClosetHome>
   Timer? _trayPoll;
   Timer? _watchTimer;
   Timer? _heartbeatTimer;
+  Timer? _stallTimer;
+  final StallWatchdog _stallWatchdog = StallWatchdog();
   String _backupPath = '';
   String _log = '';
   // Diagnostics status line: always present in the sidebar.
@@ -656,6 +667,22 @@ class _ClosetHomeState extends State<ClosetHome>
           'update_checking=$_updateChecking');
       diag.flush();
     });
+    // UI stall watchdog: a 500 ms timer on the UI isolate
+    // ticks late only when the isolate was blocked >2 s (or
+    // the machine slept); deduped to one line a minute with
+    // a suppressed count. Frame callbacks cannot do this —
+    // an idle/tray-hidden window produces no frames.
+    _stallTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      final stall =
+          _stallWatchdog.tick(DateTime.now().millisecondsSinceEpoch);
+      if (stall != null) {
+        diag.log('ui stall watchdog: ui isolate unresponsive '
+            '~${(stall.$1 / 1000).toStringAsFixed(1)}s between '
+            '500ms ticks (sleep/hibernate can look like this)'
+            '${stall.$2 > 0 ? '; ${stall.$2} more stall(s) suppressed in the last minute' : ''}');
+        diag.flush();
+      }
+    });
     _startup();
   }
 
@@ -666,6 +693,7 @@ class _ClosetHomeState extends State<ClosetHome>
     _trayPoll?.cancel();
     _watchTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _stallTimer?.cancel();
     _updateTimer?.cancel();
     _deferTimer?.cancel();
     super.dispose();
@@ -1158,6 +1186,52 @@ class _ClosetHomeState extends State<ClosetHome>
     }
   }
 
+  /// One-line health summary, first in copied/shared logs.
+  String _healthSummary(String sourceLog) {
+    final now = DateTime.now();
+    final update = _updateDownloading
+        ? 'downloading'
+        : _updateChecking
+            ? 'checking'
+            : _pauseState.isPausedAt(now)
+                ? 'paused failed_count=${_pauseState.failedCount}'
+                : _updateInfo != null
+                    ? 'update v${_updateInfo!['version']} available'
+                    : _updateStatus.replaceFirst('Auto-update: ', '');
+    return healthSummaryLine(
+      version: appVersion,
+      os: '${Platform.operatingSystem} '
+          '${Platform.operatingSystemVersion}',
+      uptime: now.difference(_sessionStartedAt),
+      updateState: update,
+      recentErrors: countRecentErrors(sourceLog),
+    );
+  }
+
+  /// Warn-only pre-update check (free disk + clock skew vs
+  /// GitHub), logged before a download/install. Never blocks
+  /// or throws: a failed probe logs unknown and proceeds.
+  Future<void> _logUpdatePreflight(Map<String, dynamic> info) async {
+    try {
+      final epoch = (info['github_date_epoch'] as num?)?.toInt();
+      final r = await RustBridge.updatePreflight(epoch);
+      final line = updatePreflightLine(
+        tempFreeBytes: (r['temp_free_bytes'] as num?)?.toInt(),
+        installFreeBytes: (r['install_free_bytes'] as num?)?.toInt(),
+        assetSize: (info['asset_size'] as num?)?.toInt() ?? 0,
+        clockSkewSeconds: (r['clock_skew_s'] as num?)?.toInt(),
+      );
+      if (line.startsWith('WARNING')) {
+        _logLine(line);
+      } else {
+        diag.log(line);
+      }
+    } catch (e) {
+      diag.log('update preflight (warn-only): probe failed ($e); '
+          'install proceeds');
+    }
+  }
+
   Future<void> _checkUpdates(
       {bool silent = false, String trigger = 'periodic'}) async {
     if (_updaterLocked) {
@@ -1358,6 +1432,7 @@ class _ClosetHomeState extends State<ClosetHome>
     }
     if (!_lockUpdater('manual-install', 'Launching installer…')) return;
     try {
+      await _logUpdatePreflight(_updateInfo ?? const {});
       await _flushStateBeforeRestart();
       final info = _updateInfo ?? const {};
       await RustBridge.recordPendingUpdate(
@@ -1451,6 +1526,7 @@ class _ClosetHomeState extends State<ClosetHome>
       _updateFallbackInstaller = '';
       _updateFallbackPage = '';
     });
+    await _logUpdatePreflight(info);
     File? dest;
     var staged = false;
     final downloadSw = Stopwatch()..start();
@@ -1699,6 +1775,7 @@ class _ClosetHomeState extends State<ClosetHome>
         'published_at': (body['published_at'] as String?) ?? '',
         'page_url': (body['html_url'] as String?) ??
             'https://github.com/shawnrodis/UtilityCloset/releases/latest',
+        'github_date_epoch': parseHttpDateEpoch(resp.headers['date']),
       };
       setState(() => _updateInfo = info);
       // Manual: bypasses the fullscreen gate.
@@ -3149,8 +3226,9 @@ class _ClosetHomeState extends State<ClosetHome>
               // back and log whether it matches.
               try {
                 final source = diag.readAll();
-                final copy =
-                    buildCopyLog(source.isNotEmpty ? source : _log);
+                final copySource = source.isNotEmpty ? source : _log;
+                final copy = buildCopyLog(copySource,
+                    healthSummary: _healthSummary(copySource));
                 await Clipboard.setData(ClipboardData(text: copy.text));
                 String readback;
                 try {
@@ -3179,7 +3257,9 @@ class _ClosetHomeState extends State<ClosetHome>
               // GitHub issue with the newest (redacted) log
               // lines; reviewing and submitting are the
               // user's call. Nothing uploads from here.
-              final url = sendLogIssueUrl(diag.readAll(), appVersion);
+              final sendSource = diag.readAll();
+              final url = sendLogIssueUrl(sendSource, appVersion,
+                  healthSummary: _healthSummary(sendSource));
               try {
                 final proc = await Process.start(
                     'rundll32', ['url.dll,FileProtocolHandler', url]);

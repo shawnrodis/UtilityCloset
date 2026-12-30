@@ -238,6 +238,16 @@ class RustBridge {
       _iso('uc_check_update',
           jsonEncode({'current_version': currentVersion, 'manual': manual}));
 
+  /// Warn-only pre-update probe: free disk on the temp and
+  /// install volumes plus local clock skew vs GitHub's Date
+  /// header epoch (from the update check / reinstall fetch).
+  /// Returns {temp_free_bytes, install_free_bytes,
+  /// clock_skew_s}; nulls where unknown. Never blocks.
+  static Future<Map<String, dynamic>> updatePreflight(
+          int? githubDateEpoch) =>
+      _iso('uc_update_preflight',
+          jsonEncode({'github_date_epoch': githubDateEpoch}));
+
   /// Dismisses the post-update changelog note only; it never
   /// blocks an automatic update.
   static Future<Map<String, dynamic>> dismissUpdate(String fingerprint) =>

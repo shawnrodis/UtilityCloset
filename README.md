@@ -44,6 +44,15 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-30: copied/shared logs (Copy Log, Send log,
+Export bundle, crash reports) start with a one-line health
+summary — app, version, OS, uptime, update state, recent
+error count. Before an update download/install, a warn-only
+preflight logs free disk (temp + install volumes) and clock
+skew vs GitHub; it never blocks the install. A UI stall
+watchdog logs a >2 s UI-isolate block once a minute at most.
+Same v1.2.6, rebuilt in place.
+
 Patched 2026-12-30: update-pause logging and Launching Reality
 deferral. A build paused after failed installs now logs the
 pause once (with its failure count and expiry) instead of
