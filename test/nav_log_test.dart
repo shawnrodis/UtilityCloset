@@ -24,6 +24,27 @@ void main() {
     });
   });
 
+  group('auditDriftTransitionLine', () {
+    test('first audit and unchanged set are quiet', () {
+      expect(auditDriftTransitionLine(null, {'a'}), isNull);
+      expect(auditDriftTransitionLine({'a', 'b'}, {'b', 'a'}), isNull);
+      expect(auditDriftTransitionLine({}, {}), isNull);
+    });
+    test('new and cleared drift log once, sorted', () {
+      final line =
+          auditDriftTransitionLine({'b', 'a'}, {'c', 'a', 'd'})!;
+      expect(line, contains('newly drifted=c, d'));
+      expect(line, contains('cleared=b'));
+      expect(line, contains('drifted 2 -> 3'));
+    });
+    test('all cleared reads as recovery', () {
+      final line = auditDriftTransitionLine({'a'}, {})!;
+      expect(line, contains('newly drifted=none'));
+      expect(line, contains('cleared=a'));
+      expect(line, contains('drifted 1 -> 0'));
+    });
+  });
+
   group('navMismatchWarning', () {
     test('aligned tables and selection are quiet', () {
       expect(

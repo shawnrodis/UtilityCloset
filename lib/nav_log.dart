@@ -1,4 +1,4 @@
-// Pure helpers for navigation/action outcome logging.
+// Pure helpers for navigation/action/audit outcome logging.
 //
 // Screen enters, button hits, and mismatch warnings go to the
 // diagnostics log (already redacted and repeat-throttled
@@ -39,4 +39,22 @@ String? navMismatchWarning({
         'outside 0..${navCount - 1}';
   }
   return null;
+}
+
+/// One line when the audit drift set changes between audits in
+/// the same session, or null for the first audit (its per-item
+/// lines already say everything) and for an unchanged set.
+/// Drift appearing/clearing is the event worth finding in a
+/// log; re-running Audit unchanged should not add a summary
+/// that looks like news.
+String? auditDriftTransitionLine(
+    Set<String>? previous, Set<String> current) {
+  if (previous == null) return null;
+  final newly = current.difference(previous).toList()..sort();
+  final cleared = previous.difference(current).toList()..sort();
+  if (newly.isEmpty && cleared.isEmpty) return null;
+  String fmt(List<String> ids) => ids.isEmpty ? 'none' : ids.join(', ');
+  return 'audit drift change: newly drifted=${fmt(newly)} '
+      'cleared=${fmt(cleared)} '
+      '(drifted ${previous.length} -> ${current.length})';
 }

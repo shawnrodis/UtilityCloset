@@ -546,6 +546,9 @@ class _ClosetHomeState extends State<ClosetHome>
   Nav _nav = Nav.overview;
   String _lastNavLogKey = '';
   int _lastNavLogMs = 0;
+  // Drift set from the last Audit this session, so a change
+  // (new drift / cleared) logs one transition line.
+  Set<String>? _lastAuditDrift;
   List<DriveRowData> _drives = [];
   List<String> _printerRows = [''];
   int _printerVersion = 0;
@@ -2548,6 +2551,10 @@ class _ClosetHomeState extends State<ClosetHome>
       }
     }
     final drifted = (r['drifted'] as List? ?? const []).map((e) => e.toString()).toList();
+    final driftTransition =
+        auditDriftTransitionLine(_lastAuditDrift, drifted.toSet());
+    _lastAuditDrift = drifted.toSet();
+    if (driftTransition != null) diag.log(driftTransition);
     if (drifted.isEmpty) {
       _logLine('Audit: everything checked is still in effect.');
       await _infoDialog('Audit — all in effect ✓',
