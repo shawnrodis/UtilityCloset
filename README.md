@@ -44,6 +44,22 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-30: update proof no longer rests on
+version.txt changing. A same-version reinstall of the same
+asset rewrites a byte-identical stamp, which used to read
+as a failed install — backup restored, failure counted,
+automatic retry paused after two. The helper now renames
+the exe and stamp aside before the installer runs (a
+locked exe can be renamed when it cannot be overwritten),
+proves the payload by hash/size/build stamp, never
+restores over a verified install, and records
+landed/failed explicitly so only real failures count; a
+proven install, an installed build matching the pending
+one, or a new patched build clears the failure record.
+Proof inputs and outcome log once per attempt. Same
+v1.2.6, rebuilt in place; the in-app update check offers
+it as a patched build.
+
 Patched 2026-12-30: copied/shared logs (Copy Log, Send log,
 Export bundle, crash reports) start with a one-line health
 summary — app, version, OS, uptime, update state, recent

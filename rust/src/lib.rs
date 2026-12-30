@@ -4320,9 +4320,15 @@ fn reset_defaults_vec() -> (Vec<String>, serde_json::Value, bool) {
 // fingerprint = a patched build was re-uploaded under the same version
 // number, and it is offered too. No dismissal blocks an automatic update; only the
 // post-update changelog note is dismissible.
-// Failed-install guard (FileNamerAI pattern): an installer that exits
-// 0 without proving the new build landed (marker empty / unchanged /
-// wrong version) rolls back to the backup instead of relaunching the
+// Failed-install guard (FileNamerAI pattern): proof never rests on
+// version.txt changing — a same-version reinstall of the same asset
+// carries a byte-identical stamp, and requiring it to change rolled
+// good installs back and counted false failures (failure count 2,
+// Dec 30). The helper renames the exe and stamp aside before the
+// installer runs and proves the payload by hash/size/build stamp;
+// it records landed/failed explicitly, and only a reported failure
+// counts. An installer that exits 0 without proving the new build
+// landed rolls back to the backup instead of relaunching the
 // unproven build; a build that fails to land twice pauses automatic
 // retry for at most 24 hours, per fingerprint (manual Check /
 // Reinstall still installs it, a re-uploaded build is never blocked,
@@ -4543,6 +4549,71 @@ fn clear_failed_block(state: &mut UpdateState) {
     state.failed_blocked_until = 0;
 }
 
+/// What the install helper reported, from its outcome marker
+/// (update-outcome.txt beside update-state.json). Only a
+/// reported failure counts toward the auto-block: no outcome
+/// (helper never ran, manual install never completed, proof
+/// inconclusive) counts nothing and the update is offered
+/// again instead of marching toward quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateOutcome { Landed, Failed, Unknown }
+
+fn parse_update_outcome(text: &str) -> UpdateOutcome {
+    let t = text.trim();
+    if t == "landed" || t.starts_with("landed ") {
+        UpdateOutcome::Landed
+    } else if t == "failed" || t.starts_with("failed ") {
+        UpdateOutcome::Failed
+    } else {
+        UpdateOutcome::Unknown
+    }
+}
+
+fn update_outcome_path() -> PathBuf {
+    update_state_path().with_file_name("update-outcome.txt")
+}
+
+fn read_update_outcome() -> (UpdateOutcome, String) {
+    let text = std::fs::read_to_string(update_outcome_path())
+        .map(|t| t.trim().to_string()).unwrap_or_default();
+    (parse_update_outcome(&text), text)
+}
+
+/// Record landed/failed atomically (tmp + rename via
+/// atomic_write). No outcome file = helper never reported.
+fn write_update_outcome_to(path: &std::path::Path, text: &str) -> bool {
+    if path.as_os_str().is_empty() { return false; }
+    atomic_write(path, &format!("{text}\n")).is_ok()
+        || std::fs::write(path, format!("{text}\n")).is_ok()
+}
+
+/// Short fingerprint for one-line proof logs (name + digest
+/// prefix; the full fingerprint is long and repetitive).
+fn short_fingerprint(fp: &str) -> String {
+    if fp.is_empty() { return "none".into(); }
+    let mut parts = fp.split('|');
+    let name = parts.next().unwrap_or("");
+    let digest = fp.rsplit('|').next().unwrap_or("");
+    let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
+    format!("{name}..{}", &digest[..8.min(digest.len())])
+}
+
+/// A failure record is cleared by a check that sees a
+/// different (newer / re-uploaded) fingerprint, or sees the
+/// failed fingerprint already installed (it landed after
+/// all): a patched build is never blocked by its
+/// predecessor's failures, and a landed build is never
+/// still quarantined. Same fingerprint, not installed: the
+/// record stands (its bounded expiry still applies).
+fn failed_cleared_by_check(
+    state: &UpdateState,
+    observed_fingerprint: &str,
+) -> bool {
+    !state.failed_fingerprint.is_empty()
+        && (state.failed_fingerprint != observed_fingerprint
+            || state.installed_fingerprint == state.failed_fingerprint)
+}
+
 /// True while the block on exactly this fingerprint is live at
 /// `now`. A different fingerprint is never blocked by it, and
 /// an expired block blocks nothing. Legacy state with no
@@ -4623,17 +4694,32 @@ fn installed_marker() -> String {
     std::fs::read_to_string(p).map(|t| t.trim().to_string()).unwrap_or_default()
 }
 
-/// Did the pending build actually land? Proof, not hope: the
-/// running version must be the pending version AND the installer
-/// marker must have changed (or newly appeared, updating from a
-/// pre-marker build) to that version. A newer version running also
-/// proves itself even with no marker (the recorded installed asset
-/// is for an older version), but a same-version patch can only be
-/// proven by the marker — version equality alone cannot tell it
-/// from the build it was meant to replace.
-fn pending_landed(state: &UpdateState, current: &str, marker: &str) -> bool {
+/// Did the pending build actually land? Proof, not hope, and
+/// never the version.txt stamp alone: a same-version
+/// reinstall of the same asset rewrites a byte-identical
+/// stamp, so an unchanged marker proves nothing either way
+/// (the stale-marker false failures, Dec 30). Landed when
+/// the running version is the pending version AND any of:
+/// the helper reported landed (it proved the payload by
+/// hash/size/rename-aside), the recorded installed
+/// fingerprint already IS the pending one, or the marker
+/// changed to that version. A newer version running also
+/// proves itself even with no marker (the recorded installed
+/// asset is for an older version).
+fn pending_landed(
+    state: &UpdateState,
+    current: &str,
+    marker: &str,
+    outcome: UpdateOutcome,
+) -> bool {
     if parse_ver(current) != parse_ver(&state.pending_version) {
         return false;
+    }
+    if outcome == UpdateOutcome::Landed
+        || (!state.pending_fingerprint.is_empty()
+            && state.installed_fingerprint == state.pending_fingerprint)
+    {
+        return true;
     }
     let marker_proves = !marker.is_empty()
         && marker != state.pending_old_marker
@@ -4729,9 +4815,10 @@ enum ReconcileAction {
 /// startup completes) records it and arms the changelog. Landed +
 /// an attempt already counted: the previous start crashed before
 /// proof, so block the build and ask the caller to roll back to
-/// the kept backup. Not landed (rolled back, cancelled, marker
-/// unproven): count the failure — auto-blocked after two — drop
-/// the pending record, fingerprint NOT recorded. Returns
+/// the kept backup. Not landed: count the failure only when the helper
+/// reported one — auto-blocked after two reported failures.
+/// No outcome counts nothing. Either way drop the pending
+/// record, fingerprint NOT recorded. Returns
 /// (state changed, action). Pure: the FFI layer runs it once per
 /// process, so periodic checks in the same launch can never count
 /// a second attempt or trigger a spurious rollback.
@@ -4740,6 +4827,7 @@ fn reconcile_update_state(
     current: &str,
     marker: &str,
     now: i64,
+    outcome: UpdateOutcome,
 ) -> (bool, ReconcileAction) {
     if state.pending_fingerprint.is_empty() || state.pending_proven {
         return (false, ReconcileAction::None);
@@ -4750,10 +4838,14 @@ fn reconcile_update_state(
     if state.installed_fingerprint == state.pending_fingerprint
         && parse_ver(current) == parse_ver(&state.pending_version)
     {
+        // Installed == pending is landed: proven, and any
+        // failure record (whatever fingerprint it named) is
+        // cleared — a landed build is never still blocked.
         state.pending_proven = true;
+        clear_failed_block(state);
         return (true, ReconcileAction::None);
     }
-    if pending_landed(state, current, marker) {
+    if pending_landed(state, current, marker, outcome) {
         if state.pending_attempts >= 1 {
             let backup_path = state.pending_backup_path.clone();
             let version = state.pending_version.clone();
@@ -4773,12 +4865,25 @@ fn reconcile_update_state(
         );
         return (true, ReconcileAction::AwaitingProof);
     }
-    // Not landed: install failed / rolled back / cancelled.
-    count_failed(state, &state.pending_fingerprint.clone(), now);
-    state.last_result = format!(
-        "update to v{} did not take (still on v{current}); rolled back or cancelled (failure {} of 2 before automatic retry pauses for up to 24 hours)",
-        state.pending_version, state.failed_count
-    );
+    // Not landed. Count only a real failure: the helper ran
+    // and reported failed. No outcome (helper never ran,
+    // manual installer never completed) or a landed report
+    // the running version contradicts counts nothing — the
+    // update is offered again without marching toward the
+    // auto-block. This is what stops a stale proof marker
+    // from quarantining a build that actually installed.
+    if outcome == UpdateOutcome::Failed {
+        count_failed(state, &state.pending_fingerprint.clone(), now);
+        state.last_result = format!(
+            "update to v{} did not take (still on v{current}); rolled back or cancelled (failure {} of 2 before automatic retry pauses for up to 24 hours)",
+            state.pending_version, state.failed_count
+        );
+    } else {
+        state.last_result = format!(
+            "update to v{} pending with no helper failure report (still on v{current}); not counted as a failure, offering again",
+            state.pending_version
+        );
+    }
     clear_pending(state);
     (true, ReconcileAction::None)
 }
@@ -4788,19 +4893,27 @@ fn reconcile_update_state(
 /// changelog, clear any failed-install block for this build, and
 /// let the caller delete the rollback backup. Returns true if
 /// this call proved the pending update.
-fn prove_first_launch(state: &mut UpdateState, current: &str, marker: &str) -> bool {
+fn prove_first_launch(
+    state: &mut UpdateState,
+    current: &str,
+    marker: &str,
+    outcome: UpdateOutcome,
+) -> bool {
     if state.pending_fingerprint.is_empty() || state.pending_proven {
         return false;
     }
-    if state.pending_attempts < 1 || !pending_landed(state, current, marker) {
+    if state.pending_attempts < 1
+        || !pending_landed(state, current, marker, outcome)
+    {
         return false;
     }
     state.installed_fingerprint = state.pending_fingerprint.clone();
     state.pending_proven = true;
     state.pending_old_marker = marker.to_string();
-    if state.failed_fingerprint == state.pending_fingerprint {
-        clear_failed_block(state);
-    }
+    // Proven success clears the failure record whatever
+    // fingerprint it named — a landed build is never still
+    // auto-blocked by an earlier build's failures.
+    clear_failed_block(state);
     state.last_result = format!("installed v{}", state.pending_version);
     true
 }
@@ -4837,10 +4950,47 @@ fn reconcile_once(current: &str) -> ReconcileAction {
     }
     let path = update_state_path();
     let mut state = load_update_state_from(&path);
-    let (changed, action) =
-        reconcile_update_state(&mut state, current, &installed_marker(), now_epoch());
+    let (outcome, outcome_text) = read_update_outcome();
+    let marker = installed_marker();
+    // Proof inputs, captured before reconcile mutates them,
+    // for the one deduped log line below (once per process
+    // by construction — periodic checks never repeat it).
+    let had_pending = !state.pending_fingerprint.is_empty();
+    let proof_inputs = format!(
+        "current=v{current} pending=v{} marker={marker:?} \
+         old_marker={:?} installed_fp={} pending_fp={} \
+         outcome={} attempts={} failed_count={}",
+        state.pending_version,
+        state.pending_old_marker,
+        short_fingerprint(&state.installed_fingerprint),
+        short_fingerprint(&state.pending_fingerprint),
+        if outcome_text.is_empty() { "none" } else { &outcome_text },
+        state.pending_attempts,
+        state.failed_count,
+    );
+    let (changed, action) = reconcile_update_state(
+        &mut state, current, &marker, now_epoch(), outcome);
     if changed {
         save_update_state_to(&path, &state);
+    }
+    if had_pending {
+        let action_label = match &action {
+            ReconcileAction::None => "none",
+            ReconcileAction::AwaitingProof => "awaiting_proof",
+            ReconcileAction::RollbackCrash { .. } => "rollback_crash",
+        };
+        disk_log(&format!(
+            "update proof: {proof_inputs} -> action={action_label} \
+             failed_count_now={} last_result={:?}",
+            state.failed_count, state.last_result,
+        ));
+    }
+    // The outcome has been consumed once nothing is pending
+    // or it is proven; awaiting proof keeps it for
+    // prove_first_launch. A stale outcome must never judge
+    // the next update (record_pending also clears it).
+    if state.pending_fingerprint.is_empty() || state.pending_proven {
+        let _ = std::fs::remove_file(update_outcome_path());
     }
     action
 }
@@ -5034,9 +5184,25 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         // A hand-installed build that was blocked is running fine,
         // so its block is cleared with the baseline.
         state.installed_fingerprint = fingerprint.clone();
-        if state.failed_fingerprint == fingerprint {
-            clear_failed_block(&mut state);
-        }
+        // Running fine by hand: no failure record survives,
+        // whatever fingerprint it named.
+        clear_failed_block(&mut state);
+        save_update_state_to(&state_path, &state);
+    }
+    // A new fingerprint (or the failed one now installed)
+    // clears the old failure record, logged once on the
+    // change: a patched build is never auto-blocked by its
+    // predecessor's failures — including the stale-marker
+    // false failures recorded before this fix.
+    if failed_cleared_by_check(&state, &fingerprint) {
+        disk_log(&format!(
+            "update: clearing failed-install record for {} \
+             (count {}) — saw {}",
+            short_fingerprint(&state.failed_fingerprint),
+            state.failed_count,
+            short_fingerprint(&fingerprint),
+        ));
+        clear_failed_block(&mut state);
         save_update_state_to(&state_path, &state);
     }
     // The failed-install block expires (at most 24 h, and a
@@ -5160,11 +5326,13 @@ fn verify_download(path: &std::path::Path, asset_name: &str, asset_size: u64, di
 /// updates — never an interactive fallback nobody asked for;
 /// interactively only when the user explicitly chose the
 /// manual installer), proves the new build landed (installer
-/// exit code + exe present + version.txt marker changed to the
-/// expected version), rolls back to the backup if it did not —
-/// including an installer that exits 0 but leaves the marker
-/// empty, unchanged, or at the wrong version, which must never
-/// relaunch the unproven build — and relaunches preserving
+/// exit code + exe present/non-empty + marker at the expected
+/// version + payload rewritten, proven by rename-aside or
+/// hash/size change — never by the version.txt stamp alone,
+/// which a same-asset reinstall rewrites byte-identically),
+/// records landed/failed explicitly, rolls back to the backup
+/// if it did not — including an installer that exits 0 but
+/// leaves no rewritten payload — and relaunches preserving
 /// tray-hidden state. The backup is kept after a proven
 /// install until the new build proves its first launch. The
 /// fingerprint is NOT recorded here: the relaunched app
@@ -5187,6 +5355,10 @@ struct HelperConfig {
     instdir: String,
     backup_path: String,
     result_path: String,
+    /// Explicit landed/failed record for the relaunched app
+    /// (update-outcome.txt); only a reported failure counts.
+    #[serde(default)]
+    outcome_path: String,
     relaunch_tray: bool,
     /// App process to wait out before touching the install
     /// folder. By pid, not image name: the helper itself runs
@@ -5217,6 +5389,7 @@ fn helper_config(
         .parent()
         .map(|d| d.join("update-result.txt").to_string_lossy().into_owned())
         .unwrap_or_default();
+    let outcome_path = update_outcome_path().to_string_lossy().into_owned();
     HelperConfig {
         mode: mode.to_string(),
         installer: installer.to_string(),
@@ -5226,6 +5399,7 @@ fn helper_config(
         instdir,
         backup_path: backup_path.to_string(),
         result_path,
+        outcome_path,
         relaunch_tray,
         wait_pid: std::process::id(),
         relaunch_exe: String::new(),
@@ -5235,16 +5409,103 @@ fn helper_config(
 /// Copy a directory tree (install folder -> backup, install
 /// folder -> temp helper copy). Files are copied over; the
 /// destination is created as needed.
+/// Files renamed aside so a locked exe/DLL can be replaced:
+/// Windows lets a running/locked file be renamed even when it
+/// cannot be overwritten or deleted. The suffix marks them
+/// for cleanup and keeps them out of backups/manifests.
+fn is_aside(path: &std::path::Path) -> bool {
+    path.file_name()
+        .map(|n| n.to_string_lossy().contains(".update-old"))
+        .unwrap_or(false)
+}
+
+fn aside_path(path: &std::path::Path) -> PathBuf {
+    let name = path.file_name()
+        .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut candidate = path.with_file_name(format!(
+        "{name}.update-old-{}", std::process::id()));
+    let mut n = 0;
+    while candidate.exists() {
+        n += 1;
+        candidate = path.with_file_name(format!(
+            "{name}.update-old-{}-{n}", std::process::id()));
+    }
+    candidate
+}
+
+/// Rename a (possibly locked) file aside. Returns the aside
+/// path, or None when absent / cannot be moved.
+fn rename_aside(path: &std::path::Path) -> Option<PathBuf> {
+    if !path.exists() { return None; }
+    let aside = aside_path(path);
+    std::fs::rename(path, &aside).ok().map(|()| aside)
+}
+
+/// Best-effort removal of renamed-aside leftovers under dir
+/// (a still-locked one stays for the next helper run).
+fn cleanup_asides(dir: &std::path::Path) -> usize {
+    let mut removed = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_aside(&path) {
+                let ok = if path.is_dir() {
+                    std::fs::remove_dir_all(&path).is_ok()
+                } else {
+                    std::fs::remove_file(&path).is_ok()
+                };
+                if ok { removed += 1; }
+            } else if path.is_dir() {
+                removed += cleanup_asides(&path);
+            }
+        }
+    }
+    removed
+}
+
+/// Copy src over dst, renaming a locked dst aside first when
+/// a plain overwrite fails. On failure after the rename, the
+/// aside copy is moved back when dst is still missing, so a
+/// failed restore never leaves the install without its exe.
+fn copy_file_replace(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(first) => {
+            let Some(aside) = rename_aside(dst) else {
+                return Err(first);
+            };
+            match std::fs::copy(src, dst) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    if !dst.exists() {
+                        let _ = std::fs::rename(&aside, dst);
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
+        if is_aside(&from) {
+            continue; // renamed-aside leftovers are not payload
+        }
         let to = dst.join(entry.file_name());
         if from.is_dir() {
             copy_dir_recursive(&from, &to)?;
         } else {
-            std::fs::copy(&from, &to)?;
+            copy_file_replace(&from, &to)?;
         }
     }
     Ok(())
@@ -5380,23 +5641,128 @@ fn marker_at(instdir: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// Payload proof evidence for an install folder: SHA-256
+/// over every payload file's relative path, size, and
+/// content hash, plus totals. version.txt, the uninstaller,
+/// and renamed-aside files are excluded — version.txt is
+/// the build stamp, checked separately, and proof must
+/// never rest on its timestamp alone.
+#[derive(Debug, PartialEq)]
+struct PayloadManifest {
+    hash: String,
+    total_size: u64,
+    files: usize,
+    exe_size: u64,
+    exe_hash: String,
+}
+
+fn file_sha256(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn payload_manifest(dir: &std::path::Path) -> PayloadManifest {
+    use sha2::Digest;
+    fn collect(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if is_aside(&path) { continue; }
+                if path.is_dir() {
+                    collect(base, &path, out);
+                } else {
+                    let rel = path.strip_prefix(base)
+                        .unwrap_or(&path).to_string_lossy()
+                        .replace('\\', "/");
+                    if rel == "version.txt" || rel == "Uninstall.exe" {
+                        continue;
+                    }
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(dir, dir, &mut files);
+    files.sort();
+    let mut hasher = sha2::Sha256::new();
+    let mut total_size = 0u64;
+    let mut exe_size = 0u64;
+    let mut exe_hash = String::new();
+    for path in &files {
+        let rel = path.strip_prefix(dir)
+            .unwrap_or(path).to_string_lossy().replace('\\', "/");
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let hash = file_sha256(path)
+            .unwrap_or_else(|| "unreadable".to_string());
+        hasher.update(rel.as_bytes());
+        hasher.update(size.to_le_bytes());
+        hasher.update(hash.as_bytes());
+        total_size += size;
+        if path.file_name()
+            .map(|n| n == "utility_closet_flutter.exe").unwrap_or(false)
+            && path.parent() == Some(dir)
+        {
+            exe_size = size;
+            exe_hash = hash;
+        }
+    }
+    PayloadManifest {
+        hash: format!("{:x}", hasher.finalize()),
+        total_size,
+        files: files.len(),
+        exe_size,
+        exe_hash,
+    }
+}
+
 /// Did the install prove itself? Installer exit 0 AND exe
-/// present AND marker non-empty, changed, and at the expected
-/// version. Anything else rolls back — an exit-0 installer
-/// that left the old build in place must never relaunch it as
-/// if it were the new one.
+/// present/non-empty AND marker at the expected version AND
+/// the payload was actually rewritten — proven by the exe
+/// having been renamed aside before the installer ran (a
+/// present exe afterwards was written by it, even when its
+/// hash and the version.txt stamp are byte-identical to the
+/// old build's: the same-asset reinstall that used to read
+/// as failure, roll back, and count toward quarantine) or
+/// by the payload hash/size changing. A changed stamp alone
+/// proves nothing. Anything else rolls back — an exit-0
+/// installer that left the old build in place must never
+/// relaunch it as if it were the new one.
 fn install_proven(
     rc: Option<i32>,
-    exe_exists: bool,
-    old_marker: &str,
     new_marker: &str,
     version: &str,
+    renamed_aside_exe: bool,
+    old: &PayloadManifest,
+    new: &PayloadManifest,
 ) -> bool {
     rc == Some(0)
-        && exe_exists
-        && !new_marker.is_empty()
-        && new_marker != old_marker
+        && new.exe_size > 0
         && new_marker.split_whitespace().next() == Some(version)
+        && (renamed_aside_exe
+            || old.hash != new.hash
+            || old.total_size != new.total_size)
+}
+
+fn write_helper_outcome(cfg: &HelperConfig, text: &str, log: &mut Vec<String>) {
+    if !write_update_outcome_to(
+        std::path::Path::new(&cfg.outcome_path), text)
+    {
+        log.push("outcome marker write failed".into());
+    }
 }
 
 fn write_helper_result(cfg: &HelperConfig, text: &str) {
@@ -5516,9 +5882,29 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
         } else {
             log.push("rollback: no backup exe found; install folder left as is".into());
         }
+        let cleaned = cleanup_asides(&instdir);
+        if cleaned > 0 {
+            log.push(format!("cleaned {cleaned} renamed-aside file(s)"));
+        }
         ok = true;
     } else {
+        let cleaned = cleanup_asides(&instdir);
+        if cleaned > 0 {
+            log.push(format!("cleaned {cleaned} renamed-aside file(s)"));
+        }
         let old_marker = marker_at(&instdir);
+        let old_manifest = payload_manifest(&instdir);
+        // One proof-inputs line per install attempt.
+        log.push(format!(
+            "proof before: old_marker={old_marker:?} \
+             payload_sha256={} payload_size={} payload_files={} \
+             exe_size={} exe_sha256={}",
+            &old_manifest.hash[..16.min(old_manifest.hash.len())],
+            old_manifest.total_size,
+            old_manifest.files,
+            old_manifest.exe_size,
+            &old_manifest.exe_hash[..16.min(old_manifest.exe_hash.len())],
+        ));
         if instdir.join("utility_closet_flutter.exe").exists() {
             match backup_install(&instdir, &backup) {
                 Ok(()) => log.push("backup: install folder staged, verified, swapped into rollback backup".into()),
@@ -5528,6 +5914,7 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                     // vanished exe with nothing to restore.
                     log.push(format!(
                         "ERROR: backup failed ({e}); install aborted, current build left untouched"));
+                    write_helper_outcome(cfg, "failed reason=backup", &mut log);
                     write_helper_result(cfg,
                         "update aborted: rollback backup could not be verified; current build untouched");
                     write_diagnostic_bundle("backup-abort",
@@ -5544,6 +5931,20 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                 }
             }
         }
+        // Rename the exe and build stamp aside before the
+        // installer runs: a locked exe (another instance, AV
+        // scan) can be renamed when it cannot be overwritten,
+        // so the installer can write the new one — and a
+        // present exe/stamp afterwards was written by the
+        // installer, which is proof even when hash and stamp
+        // are identical to the old build's (same-version
+        // reinstall of the same asset).
+        let renamed_exe = rename_aside(
+            &instdir.join("utility_closet_flutter.exe"));
+        let renamed_marker = rename_aside(&instdir.join("version.txt"));
+        log.push(format!(
+            "renamed aside exe={} version_txt={}",
+            renamed_exe.is_some(), renamed_marker.is_some()));
         // Silent installs spawn hidden; the manual interactive
         // installer is the one the user explicitly chose to
         // watch, so it keeps its window.
@@ -5584,8 +5985,34 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
         };
         let new_marker = marker_at(&instdir);
         let exe_exists = instdir.join("utility_closet_flutter.exe").exists();
-        ok = install_proven(rc, exe_exists, &old_marker, &new_marker, &cfg.version);
+        let new_manifest = payload_manifest(&instdir);
+        // One proof-outcome line per install attempt, with
+        // every input the verdict rested on.
+        log.push(format!(
+            "proof after: rc={rc:?} old_marker={old_marker:?} \
+             new_marker={new_marker:?} payload_sha256={}->{} \
+             payload_size={}->{} payload_files={}->{} \
+             exe_size={}->{} exe_sha256={} renamed_aside_exe={}",
+            &old_manifest.hash[..16.min(old_manifest.hash.len())],
+            &new_manifest.hash[..16.min(new_manifest.hash.len())],
+            old_manifest.total_size, new_manifest.total_size,
+            old_manifest.files, new_manifest.files,
+            old_manifest.exe_size, new_manifest.exe_size,
+            &new_manifest.exe_hash[..16.min(new_manifest.exe_hash.len())],
+            renamed_exe.is_some(),
+        ));
+        ok = install_proven(
+            rc, &new_marker, &cfg.version,
+            renamed_exe.is_some(), &old_manifest, &new_manifest);
         if ok {
+            // Verified success: record landed, never restore
+            // the backup over the new build.
+            write_helper_outcome(cfg, "landed", &mut log);
+            let cleaned = cleanup_asides(&instdir);
+            if cleaned > 0 {
+                log.push(format!(
+                    "cleaned {cleaned} renamed-aside file(s)"));
+            }
             write_helper_result(
                 cfg,
                 &format!(
@@ -5597,6 +6024,15 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                 "install proven: rc={rc:?} marker {old_marker:?} -> {new_marker:?}"
             ));
         } else {
+            let fail_reason = if rc.is_none() {
+                "installer-spawn"
+            } else if rc != Some(0) {
+                "installer-exit"
+            } else {
+                "proof"
+            };
+            write_helper_outcome(
+                cfg, &format!("failed reason={fail_reason}"), &mut log);
             write_helper_result(
                 cfg,
                 &format!(
@@ -5644,6 +6080,11 @@ fn run_update_helper(cfg: &HelperConfig) -> serde_json::Value {
                         std::thread::sleep(Duration::from_secs(2));
                     }
                 }
+            }
+            let cleaned = cleanup_asides(&instdir);
+            if cleaned > 0 {
+                log.push(format!(
+                    "cleaned {cleaned} renamed-aside file(s)"));
             }
         }
     }
@@ -6550,6 +6991,9 @@ pub extern "C" fn uc_record_pending_update(input: *const c_char) -> *mut c_char 
     let text = cstr_to_string(input);
     let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // A stale outcome from an earlier update must never
+    // judge this one; the helper writes a fresh one.
+    let _ = std::fs::remove_file(update_outcome_path());
     let path = update_state_path();
     let mut state = load_update_state_from(&path);
     record_pending(
@@ -6660,10 +7104,22 @@ pub extern "C" fn uc_prove_first_launch(input: *const c_char) -> *mut c_char {
     } else {
         PathBuf::from(&state.pending_backup_path)
     };
-    let proven = prove_first_launch(&mut state, &current, &installed_marker());
+    let (outcome, outcome_text) = read_update_outcome();
+    let marker = installed_marker();
+    let pending_fp = short_fingerprint(&state.pending_fingerprint);
+    let proven = prove_first_launch(&mut state, &current, &marker, outcome);
     if proven {
+        // One line, on the proven transition only.
+        disk_log(&format!(
+            "update proof: first launch proven v{current} \
+             marker={marker:?} pending_fp={pending_fp} \
+             outcome={} failed_count_now={}",
+            if outcome_text.is_empty() { "none" } else { &outcome_text },
+            state.failed_count,
+        ));
         save_update_state_to(&path, &state);
         let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::remove_file(update_outcome_path());
     }
     json_ptr(serde_json::json!({
         "ok": proven,
@@ -7157,15 +7613,38 @@ mod tests {
 
     #[test]
     fn native_helper_proof_config_and_copy() {
-        // Proof matrix: rc=0 alone never proves a landing —
-        // marker must be non-empty, changed, and at the version.
-        assert!(install_proven(Some(0), true, "1.2.6 a", "1.2.6 b", "1.2.6"));
-        assert!(!install_proven(Some(0), true, "1.2.6 a", "1.2.6 a", "1.2.6"));
-        assert!(!install_proven(Some(0), true, "1.2.6 a", "", "1.2.6"));
-        assert!(!install_proven(Some(0), true, "1.2.6 a", "1.2.5 b", "1.2.6"));
-        assert!(!install_proven(Some(1), true, "1.2.6 a", "1.2.6 b", "1.2.6"));
-        assert!(!install_proven(None, true, "1.2.6 a", "1.2.6 b", "1.2.6"));
-        assert!(!install_proven(Some(0), false, "1.2.6 a", "1.2.6 b", "1.2.6"));
+        // Proof matrix: rc=0 alone never proves a landing, and
+        // neither does a changed version.txt stamp. The payload
+        // must be rewritten (rename-aside or hash/size change),
+        // exe present/non-empty, marker at the version. A
+        // same-asset reinstall — identical stamp, identical
+        // payload, exe renamed aside and rewritten — lands:
+        // requiring the stamp to change was the stale-marker
+        // false-failure loop (failure count 2, Dec 30).
+        let manifest = |hash: &str, total: u64, exe: u64| PayloadManifest {
+            hash: hash.into(), total_size: total, files: 3,
+            exe_size: exe, exe_hash: "exe".into(),
+        };
+        let old = manifest("aaa", 1000, 100);
+        assert!(install_proven(Some(0), "1.2.6 a", "1.2.6", true,
+            &old, &manifest("aaa", 1000, 100)));
+        assert!(install_proven(Some(0), "1.2.6 b", "1.2.6", false,
+            &old, &manifest("bbb", 1000, 100)));
+        assert!(install_proven(Some(0), "1.2.6 b", "1.2.6", false,
+            &old, &manifest("aaa", 1001, 100)));
+        // Stamp changed, payload identical, nothing renamed: no.
+        assert!(!install_proven(Some(0), "1.2.6 b", "1.2.6", false,
+            &old, &manifest("aaa", 1000, 100)));
+        assert!(!install_proven(Some(0), "", "1.2.6", true,
+            &old, &manifest("bbb", 1000, 100)));
+        assert!(!install_proven(Some(0), "1.2.5 b", "1.2.6", true,
+            &old, &manifest("bbb", 1000, 100)));
+        assert!(!install_proven(Some(1), "1.2.6 b", "1.2.6", true,
+            &old, &manifest("bbb", 1000, 100)));
+        assert!(!install_proven(None, "1.2.6 b", "1.2.6", true,
+            &old, &manifest("bbb", 1000, 100)));
+        assert!(!install_proven(Some(0), "1.2.6 b", "1.2.6", true,
+            &old, &manifest("bbb", 900, 0)));
         // Config: instdir derived from the running exe, never
         // hardcoded Program Files; round-trips through JSON.
         let cfg = helper_config(
@@ -7227,12 +7706,14 @@ mod tests {
         std::fs::create_dir_all(&instdir).unwrap();
         std::fs::write(instdir.join("utility_closet_flutter.exe"), b"old").unwrap();
         std::fs::write(instdir.join("version.txt"), "1.2.6 old").unwrap();
-        // Fake silent installer: lands the new marker.
+        // Fake silent installer: lands the new exe + marker
+        // (the helper renamed both aside first, so a present
+        // exe afterwards was written by the installer).
         let installer = base.join("setup.sh");
         std::fs::write(
             &installer,
             format!(
-                "#!/bin/sh\nprintf '1.2.6 new' > '{}/version.txt'\n",
+                "#!/bin/sh\nprintf 'new-exe' > '{0}/utility_closet_flutter.exe'\nprintf '1.2.6 new' > '{0}/version.txt'\n",
                 instdir.display()
             ),
         )
@@ -7249,6 +7730,7 @@ mod tests {
             false,
         );
         cfg.result_path = base.join("update-result.txt").to_string_lossy().into_owned();
+        cfg.outcome_path = base.join("update-outcome.txt").to_string_lossy().into_owned();
         cfg.wait_pid = 0;
         cfg.relaunch_exe = "/bin/true".into();
         let r = run_update_helper(&cfg);
@@ -7257,12 +7739,21 @@ mod tests {
         assert!(std::fs::read_to_string(base.join("update-result.txt"))
             .unwrap()
             .contains("awaiting first-launch proof"));
+        assert_eq!(
+            std::fs::read_to_string(base.join("update-outcome.txt"))
+                .unwrap().trim(),
+            "landed");
+        // No renamed-aside leftovers after a proven install.
+        assert!(!std::fs::read_dir(&instdir).unwrap().flatten()
+            .any(|e| is_aside(&e.path())));
         // Backup kept until first-launch proof, holding the old build.
         assert_eq!(
             std::fs::read_to_string(base.join("rollback").join("version.txt")).unwrap(),
             "1.2.6 old"
         );
-        // Installer exits 0 but lands nothing: roll back.
+        // Installer exits 0 but lands nothing (exe/stamp were
+        // renamed aside and never rewritten): roll back and
+        // report the failure explicitly.
         std::fs::write(&installer, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::write(instdir.join("version.txt"), "1.2.6 new").unwrap();
         let r = run_update_helper(&cfg);
@@ -7272,6 +7763,26 @@ mod tests {
             "1.2.6 new",
             "backup at this point holds the proven build"
         );
+        assert_eq!(
+            std::fs::read_to_string(base.join("update-outcome.txt"))
+                .unwrap().trim(),
+            "failed reason=proof");
+        // Same-asset reinstall: identical exe bytes, identical
+        // stamp. Rename-aside + rewrite proves it landed —
+        // this used to roll back and count a false failure.
+        std::fs::write(
+            &installer,
+            format!(
+                "#!/bin/sh\nprintf 'new-exe' > '{0}/utility_closet_flutter.exe'\nprintf '1.2.6 new' > '{0}/version.txt'\n",
+                instdir.display()
+            ),
+        ).unwrap();
+        let r = run_update_helper(&cfg);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(
+            std::fs::read_to_string(base.join("update-outcome.txt"))
+                .unwrap().trim(),
+            "landed");
         // Rollback mode restores the backup over the install.
         std::fs::write(instdir.join("version.txt"), "1.2.6 crashed").unwrap();
         cfg.mode = "rollback".into();
@@ -7327,9 +7838,9 @@ mod tests {
         // A proven install clears the block, expiry included.
         record_pending(&mut st, patched, "1.2.6", "notes", "1.2.6 old", "backup");
         let (_, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 new", now);
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 new", now, UpdateOutcome::Unknown);
         assert_eq!(action, ReconcileAction::AwaitingProof);
-        assert!(prove_first_launch(&mut st, "1.2.6", "1.2.6 new"));
+        assert!(prove_first_launch(&mut st, "1.2.6", "1.2.6 new", UpdateOutcome::Unknown));
         assert!(st.failed_fingerprint.is_empty());
         assert_eq!(st.failed_blocked_until, 0);
     }
@@ -7390,8 +7901,9 @@ mod tests {
                 "1.2.6 2026-12-24 01:00", r"C:\Users\x\AppData\Roaming\UtilityCloset\rollback");
             assert_eq!(st.pending_attempts, 0);
             assert!(!st.pending_proven);
-            let (changed, action) =
-                reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00", 1_000_000);
+            let (changed, action) = reconcile_update_state(
+                &mut st, "1.2.6", "1.2.6 2026-12-24 01:00",
+                1_000_000, UpdateOutcome::Failed);
             assert!(changed);
             assert_eq!(action, ReconcileAction::None);
             assert_eq!(st.failed_fingerprint, patched);
@@ -7411,7 +7923,9 @@ mod tests {
         };
         record_pending(&mut st2, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
             "1.2.6", "", "1.2.5 x", "backup");
-        let (_, action) = reconcile_update_state(&mut st2, "1.2.5", "1.2.5 x", 1_000_000);
+        let (_, action) = reconcile_update_state(
+            &mut st2, "1.2.5", "1.2.5 x", 1_000_000,
+            UpdateOutcome::Failed);
         assert_eq!(action, ReconcileAction::None);
         assert_eq!(st2.failed_count, 1);
         assert!(st2.last_result.contains("did not take"));
@@ -7430,7 +7944,7 @@ mod tests {
         record_pending(&mut st, patched, "1.2.6", "notes",
             "1.2.6 2026-12-24 01:00", "backup");
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000, UpdateOutcome::Unknown);
         assert!(changed);
         assert_eq!(action, ReconcileAction::AwaitingProof);
         // Not recorded yet, changelog not armed: proof is still owed.
@@ -7438,17 +7952,17 @@ mod tests {
             "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a");
         assert!(changelog_value(&st, "1.2.6").is_null());
         // Startup completes: proof records it and clears the block.
-        assert!(prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
+        assert!(prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", UpdateOutcome::Unknown));
         assert_eq!(st.installed_fingerprint, patched);
         assert!(st.failed_fingerprint.is_empty());
         assert_eq!(st.failed_count, 0);
         assert_eq!(changelog_value(&st, "1.2.6")["version"], "1.2.6");
         // Later starts: proven pending is inert, never a crash.
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000, UpdateOutcome::Unknown);
         assert!(!changed);
         assert_eq!(action, ReconcileAction::None);
-        assert!(!prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00"));
+        assert!(!prove_first_launch(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", UpdateOutcome::Unknown));
     }
 
     #[test]
@@ -7462,13 +7976,13 @@ mod tests {
             "1.2.6 2026-12-24 01:00", r"C:\backup\rollback");
         // First start of the landed build: attempt counted.
         let (_, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000, UpdateOutcome::Unknown);
         assert_eq!(action, ReconcileAction::AwaitingProof);
         // It crashed before proof; the next start rolls back to the
         // kept backup instead of running the bad build again, and
         // the build is paused from automatic reinstall for up to 24 hours.
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000, UpdateOutcome::Unknown);
         assert!(changed);
         assert_eq!(action, ReconcileAction::RollbackCrash {
             backup_path: r"C:\backup\rollback".into(),
@@ -7504,9 +8018,13 @@ mod tests {
         };
         record_pending(&mut st, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
             "1.2.6", "", "1.2.6 2026-12-24 01:00", "backup");
-        assert!(!pending_landed(&st, "1.2.6", "1.2.6 2026-12-24 01:00"));
-        let (_, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 01:00", 1_000_000);
+        assert!(!pending_landed(
+            &st, "1.2.6", "1.2.6 2026-12-24 01:00",
+            UpdateOutcome::Unknown));
+        // Helper reported the failure, so it counts.
+        let (_, action) = reconcile_update_state(
+            &mut st, "1.2.6", "1.2.6 2026-12-24 01:00",
+            1_000_000, UpdateOutcome::Failed);
         assert_eq!(action, ReconcileAction::None);
         assert_eq!(st.failed_count, 1);
         // A genuinely newer version running proves itself even if
@@ -7517,7 +8035,175 @@ mod tests {
         };
         record_pending(&mut st2, "UtilityCloset-Setup-v1.2.6.exe|2|t|sha256:b",
             "1.2.6", "", "1.2.5 2026-12-20 01:00", "backup");
-        assert!(pending_landed(&st2, "1.2.6", ""));
+        assert!(pending_landed(&st2, "1.2.6", "", UpdateOutcome::Unknown));
+    }
+
+    #[test]
+    fn stale_marker_outcome_landed_proves_and_clears() {
+        // The Dec 30 loop: same-version reinstall, stamp
+        // byte-identical (stale marker), failure count already
+        // 2. The helper proved the payload and reported
+        // landed, so reconcile awaits proof instead of
+        // counting another failure, and first-launch proof
+        // records it and clears the block.
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let mut st = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            failed_fingerprint: patched.into(),
+            failed_count: 2,
+            failed_blocked_until: 1_000_000 + FAILED_BLOCK_SECS,
+            ..Default::default()
+        };
+        record_pending(&mut st, patched, "1.2.6", "notes",
+            "1.2.6 2026-12-24 01:00", "backup");
+        let (_, action) = reconcile_update_state(
+            &mut st, "1.2.6", "1.2.6 2026-12-24 01:00",
+            1_000_000, UpdateOutcome::Landed);
+        assert_eq!(action, ReconcileAction::AwaitingProof);
+        assert_eq!(st.failed_count, 2, "no new failure counted");
+        assert!(prove_first_launch(
+            &mut st, "1.2.6", "1.2.6 2026-12-24 01:00",
+            UpdateOutcome::Landed));
+        assert_eq!(st.installed_fingerprint, patched);
+        assert!(st.failed_fingerprint.is_empty());
+        assert_eq!(st.failed_count, 0);
+        assert_eq!(st.failed_blocked_until, 0);
+        // Proven success clears a record naming another build.
+        let mut st2 = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            failed_fingerprint: "UtilityCloset-Setup-v1.2.5.exe|9|t|sha256:z".into(),
+            failed_count: 2,
+            ..Default::default()
+        };
+        record_pending(&mut st2, patched, "1.2.6", "",
+            "1.2.6 old", "backup");
+        let (_, action) = reconcile_update_state(
+            &mut st2, "1.2.6", "1.2.6 new", 1_000_000,
+            UpdateOutcome::Unknown);
+        assert_eq!(action, ReconcileAction::AwaitingProof);
+        assert!(prove_first_launch(
+            &mut st2, "1.2.6", "1.2.6 new", UpdateOutcome::Unknown));
+        assert!(st2.failed_fingerprint.is_empty());
+        assert_eq!(st2.failed_count, 0);
+    }
+
+    #[test]
+    fn no_outcome_never_counts_a_failure() {
+        // Pending with no helper report (never ran, manual
+        // install never completed): dropped, nothing counted,
+        // offered again — never marched toward quarantine.
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let mut st = UpdateState {
+            installed_fingerprint: "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a".into(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            record_pending(&mut st, patched, "1.2.6", "",
+                "1.2.6 2026-12-24 01:00", "backup");
+            let (_, action) = reconcile_update_state(
+                &mut st, "1.2.6", "1.2.6 2026-12-24 01:00",
+                1_000_000, UpdateOutcome::Unknown);
+            assert_eq!(action, ReconcileAction::None);
+            assert!(st.pending_fingerprint.is_empty());
+        }
+        assert_eq!(st.failed_count, 0);
+        assert!(st.last_result.contains("not counted"));
+        assert_eq!(update_decision(
+            "1.2.6", "1.2.6", patched, &st, false, 1_000_000),
+            "patch_available");
+        // Outcome parsing: torn/unknown text counts nothing.
+        assert_eq!(parse_update_outcome("landed"), UpdateOutcome::Landed);
+        assert_eq!(parse_update_outcome("failed reason=proof\n"),
+            UpdateOutcome::Failed);
+        assert_eq!(parse_update_outcome(""), UpdateOutcome::Unknown);
+        assert_eq!(parse_update_outcome("garbage"), UpdateOutcome::Unknown);
+    }
+
+    #[test]
+    fn installed_equals_pending_is_landed_and_clears() {
+        let fp = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let mut st = UpdateState {
+            installed_fingerprint: fp.into(),
+            failed_fingerprint: fp.into(),
+            failed_count: 2,
+            failed_blocked_until: 1_000_000 + FAILED_BLOCK_SECS,
+            ..Default::default()
+        };
+        record_pending(&mut st, fp, "1.2.6", "notes",
+            "1.2.6 2026-12-24 01:00", "backup");
+        assert!(pending_landed(
+            &st, "1.2.6", "1.2.6 2026-12-24 01:00",
+            UpdateOutcome::Unknown));
+        let (_, action) = reconcile_update_state(
+            &mut st, "1.2.6", "1.2.6 2026-12-24 01:00",
+            1_000_000, UpdateOutcome::Unknown);
+        assert_eq!(action, ReconcileAction::None);
+        assert!(st.pending_proven);
+        assert_eq!(st.failed_count, 0);
+        assert!(st.failed_fingerprint.is_empty());
+    }
+
+    #[test]
+    fn new_fingerprint_clears_old_failure_record() {
+        let old = "UtilityCloset-Setup-v1.2.6.exe|1|t1|sha256:a";
+        let patched = "UtilityCloset-Setup-v1.2.6.exe|2|t2|sha256:b";
+        let mut st = UpdateState {
+            installed_fingerprint: old.into(),
+            failed_fingerprint: old.into(),
+            failed_count: 2,
+            ..Default::default()
+        };
+        // Same fingerprint, not installed: record stands.
+        let mut st_same = st.clone();
+        st_same.installed_fingerprint =
+            "UtilityCloset-Setup-v1.2.5.exe|1|t|sha256:z".into();
+        assert!(!failed_cleared_by_check(&st_same, old));
+        // New patched build observed: old record clears.
+        assert!(failed_cleared_by_check(&st_same, patched));
+        // Failed build is the installed one: it landed.
+        assert!(failed_cleared_by_check(&st, old));
+        // No record: nothing to clear.
+        assert!(!failed_cleared_by_check(
+            &UpdateState::default(), patched));
+    }
+
+    #[test]
+    fn manifest_hashes_payload_not_stamp_or_asides() {
+        let base = std::env::temp_dir()
+            .join(format!("uc-manifest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::write(base.join("utility_closet_flutter.exe"), b"exe-v1").unwrap();
+        std::fs::write(base.join("data").join("app.so"), b"dart-v1").unwrap();
+        std::fs::write(base.join("version.txt"), b"1.2.6 stamp-a").unwrap();
+        std::fs::write(base.join("Uninstall.exe"), b"uninst").unwrap();
+        let a = payload_manifest(&base);
+        assert_eq!(a.files, 2);
+        assert_eq!(a.exe_size, 6);
+        // Stamp-only change: manifest unchanged.
+        std::fs::write(base.join("version.txt"), b"1.2.6 stamp-b").unwrap();
+        assert_eq!(payload_manifest(&base), a);
+        // Same-size content change: hash moves, size does not.
+        std::fs::write(base.join("data").join("app.so"), b"dart-v2").unwrap();
+        let b = payload_manifest(&base);
+        assert_ne!(b.hash, a.hash);
+        assert_eq!(b.total_size, a.total_size);
+        // Renamed-aside leftovers are not payload, and cleanup
+        // removes them.
+        std::fs::write(
+            base.join("utility_closet_flutter.exe.update-old-1"),
+            b"exe-v1").unwrap();
+        assert_eq!(payload_manifest(&base), b);
+        assert_eq!(cleanup_asides(&base), 1);
+        // Outcome marker round-trips atomically.
+        let outcome = base.join("update-outcome.txt");
+        assert!(write_update_outcome_to(&outcome, "failed reason=proof"));
+        assert_eq!(std::fs::read_to_string(&outcome).unwrap().trim(),
+            "failed reason=proof");
+        assert!(write_update_outcome_to(&outcome, "landed"));
+        assert_eq!(std::fs::read_to_string(&outcome).unwrap().trim(),
+            "landed");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -7534,7 +8220,7 @@ mod tests {
             ..Default::default()
         };
         let (changed, action) =
-            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000);
+            reconcile_update_state(&mut st, "1.2.6", "1.2.6 2026-12-24 02:00", 1_000_000, UpdateOutcome::Unknown);
         assert!(changed);
         assert_eq!(action, ReconcileAction::None);
         assert!(st.pending_proven);

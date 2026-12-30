@@ -12,6 +12,10 @@
 !define APP_VERSION "1.2.6"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/UtilityCloset"
+; CI passes /DBUILD_STAMP=<commit>; local builds stamp "local".
+!ifndef BUILD_STAMP
+  !define BUILD_STAMP "local"
+!endif
 
 Name "${APP_NAME} ${APP_VERSION}"
 ; VERSIONINFO so the unsigned installer/uninstaller at least
@@ -66,10 +70,14 @@ Section "${APP_NAME}" SecApp
     Delete "$INSTDIR\utility_closet_flutter.exe.old"
   exe_done:
   Delete "$INSTDIR\UtilityCloset.exe"
-  ; Build marker the updater uses to prove a new build landed
-  ; (version + compile date/time; a same-version patch changes it).
+  ; Build marker / build stamp: version, compile date/time,
+  ; and the CI commit (BUILD_STAMP, passed by the workflow).
+  ; The update helper logs it as proof evidence but never
+  ; rests proof on this stamp alone — a same-version
+  ; reinstall of the same asset rewrites it byte-identically
+  ; and must still land.
   FileOpen $0 "$INSTDIR\version.txt" w
-  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__}"
+  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__} ${BUILD_STAMP}"
   FileClose $0
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
