@@ -258,6 +258,7 @@ void main() {
       expect(
         launchingRealityStateCandidates(
             overrideDir: r'D:\lr',
+            applicationSupportDir: '/Users/x/Library/Application Support',
             documentsDir: r'C:\Users\x\Documents',
             separator: r'\'),
         [r'D:\lr\state.json', r'D:\lr\Launching Reality\state.json'],
@@ -266,6 +267,31 @@ void main() {
         launchingRealityStateCandidates(
             overrideDir: r'D:\lr\state.json', separator: r'\'),
         [r'D:\lr\state.json'],
+      );
+    });
+
+    test('macOS: Application Support first, Documents fallback', () {
+      expect(
+        launchingRealityStateCandidates(
+            applicationSupportDir: '/Users/x/Library/Application Support',
+            documentsDir: '/Users/x/Documents'),
+        [
+          '/Users/x/Library/Application Support/Launching Reality/state.json',
+          '/Users/x/Documents/Launching Reality/state.json',
+        ],
+      );
+      // Application Support alone still yields its candidate;
+      // blank values are ignored.
+      expect(
+        launchingRealityStateCandidates(
+            applicationSupportDir: '/Users/x/Library/Application Support',
+            documentsDir: '  '),
+        ['/Users/x/Library/Application Support/Launching Reality/state.json'],
+      );
+      expect(
+        launchingRealityStateCandidates(
+            applicationSupportDir: ' ', documentsDir: '/Users/x/Documents'),
+        ['/Users/x/Documents/Launching Reality/state.json'],
       );
     });
   });

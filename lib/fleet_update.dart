@@ -14,8 +14,12 @@
 //    once per fingerprint+expiry, with repeat checks quiet.
 //
 // 2. Launching Reality catalog deferral. Launching Reality
-//    publishes <Documents>/Launching Reality/state.json
-//    (LAUNCHING_REALITY_DIR overrides that directory) with a
+//    publishes state.json under <Documents>/Launching Reality
+//    on Windows, and under ~/Library/Application
+//    Support/Launching Reality on macOS (Documents there is
+//    only a fallback when the new file is missing;
+//    LAUNCHING_REALITY_DIR overrides that directory and is
+//    exclusive) with a
 //    catalog of the fleet's latest releases. When that state is
 //    fresh and says this app is current or already owed an
 //    update, a background check skips GitHub entirely — the
@@ -262,8 +266,16 @@ LaunchingRealityDecision evaluateLaunchingRealityState(
 /// Documents-style parent holding "Launching Reality". When the
 /// override is set there is no fallback to the default — a
 /// missing override means no Launching Reality here.
+/// Otherwise the macOS Application Support location (passed
+/// only on macOS) comes first and Documents is the fallback;
+/// on Windows applicationSupportDir is null, so the sole
+/// candidate is the Documents path, as before. Callers take
+/// the first candidate that exists, so when the Application
+/// Support file is present the Documents fallback is never
+/// stat'ed (Documents is TCC-protected on macOS).
 List<String> launchingRealityStateCandidates({
   String? overrideDir,
+  String? applicationSupportDir,
   String? documentsDir,
   String separator = '/',
 }) {
@@ -277,9 +289,17 @@ List<String> launchingRealityStateCandidates({
       join(join(override, 'Launching Reality'), 'state.json'),
     ];
   }
+  final candidates = <String>[];
+  final applicationSupport = applicationSupportDir?.trim() ?? '';
+  if (applicationSupport.isNotEmpty) {
+    candidates.add(
+        join(join(applicationSupport, 'Launching Reality'), 'state.json'));
+  }
   final documents = documentsDir?.trim() ?? '';
-  if (documents.isEmpty) return const [];
-  return [join(join(documents, 'Launching Reality'), 'state.json')];
+  if (documents.isNotEmpty) {
+    candidates.add(join(join(documents, 'Launching Reality'), 'state.json'));
+  }
+  return candidates;
 }
 
 /// Throttles the deferral log line: once per state/latest

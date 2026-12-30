@@ -54,6 +54,9 @@ state. When Launching Reality's published fleet state
 Utility Closet is current or already owed an update,
 background checks skip GitHub that cycle; stale or missing
 state, and explicit Check / Reinstall, behave as before.
+The deferral also follows Launching Reality's macOS state
+move to Application Support, with Documents only as a
+fallback there; Windows is unchanged.
 Same v1.2.6, rebuilt in place.
 
 Patched 2026-12-28: the installed exe vanished twice after

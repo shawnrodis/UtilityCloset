@@ -1053,6 +1053,7 @@ class _ClosetHomeState extends State<ClosetHome>
     try {
       final override = Platform.environment['LAUNCHING_REALITY_DIR'];
       String? documents;
+      String? applicationSupport;
       if (override == null || override.trim().isEmpty) {
         try {
           documents = RustBridge.documentsDirSync();
@@ -1064,9 +1065,21 @@ class _ClosetHomeState extends State<ClosetHome>
             documents = p.join(home, 'Documents');
           }
         }
+        // Launching Reality moved its macOS state to
+        // Application Support (Documents is TCC-protected);
+        // that candidate goes first there, Documents only as
+        // fallback. Windows stays Documents-only.
+        if (Platform.isMacOS) {
+          final home = Platform.environment['HOME'];
+          if (home != null && home.isNotEmpty) {
+            applicationSupport =
+                p.join(home, 'Library', 'Application Support');
+          }
+        }
       }
       final candidates = launchingRealityStateCandidates(
         overrideDir: override,
+        applicationSupportDir: applicationSupport,
         documentsDir: documents,
         separator: Platform.pathSeparator,
       );
