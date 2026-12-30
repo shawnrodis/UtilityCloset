@@ -1410,9 +1410,25 @@ fn save_config_vec(drives: &[DriveRow]) -> Result<(), String> {
 // Backup folder (cached with OnceLock — see egui comment in code)
 // ---------------------------------------------------------------------------
 
-/// The app's backup folder: Documents\Utility Closet. Documents is
-/// read from the Shell Folders registry value (which follows OneDrive
-/// redirection) with a USERPROFILE\Documents fallback.
+/// The real Documents folder: read from the Shell Folders
+/// registry value (which follows OneDrive redirection) with a
+/// USERPROFILE\Documents fallback. Also where Launching Reality
+/// publishes its fleet state (Documents\Launching Reality), so
+/// both apps must resolve it the same way.
+pub fn documents_dir() -> PathBuf {
+    let docs: Option<PathBuf> = reg_sz(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+        "Personal",
+    ).filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+    docs.unwrap_or_else(|| {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join("Documents")
+    })
+}
+
+/// The app's backup folder: Documents\Utility Closet.
 pub fn backup_dir() -> PathBuf {
     // Cached after the first call (OnceLock): the old version ran
     // `reg query` on EVERY call, and the Overview and Backup pages
@@ -1426,17 +1442,7 @@ pub fn backup_dir() -> PathBuf {
     // restart anyway), so caching it is safe.
     static CACHED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CACHED
-        .get_or_init(|| {
-            let docs: Option<PathBuf> = reg_sz(
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
-                "Personal",
-            ).filter(|v| !v.trim().is_empty()).map(PathBuf::from);
-            let base = docs.unwrap_or_else(|| {
-                let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
-                PathBuf::from(home).join("Documents")
-            });
-            base.join("Utility Closet")
-        })
+        .get_or_init(|| documents_dir().join("Utility Closet"))
         .clone()
 }
 
@@ -4941,8 +4947,12 @@ fn check_update_value(current_version: &str, manual: bool) -> serde_json::Value 
         "published_at": v["published_at"].as_str().unwrap_or(""),
         "changelog": changelog_value(&state, current_version),
         "last_result": state.last_result,
+        // Persisted failed-install pause, surfaced on every
+        // answer so the UI heartbeat/log can name it instead of
+        // only the in-session check-failure counter.
         "failed_count": state.failed_count,
         "failed_blocked_until": state.failed_blocked_until,
+        "failed_fingerprint": state.failed_fingerprint,
         "catalog_age_s": if not_modified { Some(0) }
             else { catalog_age_secs(&read_catalog_cache()) },
         "last_success_epoch":
@@ -6521,6 +6531,9 @@ pub extern "C" fn uc_prove_first_launch(input: *const c_char) -> *mut c_char {
         "ok": proven,
         "changelog": changelog_value(&state, &current),
         "last_result": state.last_result,
+        "failed_count": state.failed_count,
+        "failed_blocked_until": state.failed_blocked_until,
+        "failed_fingerprint": state.failed_fingerprint,
     }))
     })
 }
@@ -6566,7 +6579,11 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
         "awaiting_proof": !state.pending_fingerprint.is_empty()
             && !state.pending_proven
             && state.pending_attempts >= 1,
+        // Persisted failed-install pause, so the heartbeat can
+        // name it before (or without) a GitHub check.
         "failed_count": state.failed_count,
+        "failed_blocked_until": state.failed_blocked_until,
+        "failed_fingerprint": state.failed_fingerprint,
     }))
     })
 }
@@ -6722,6 +6739,18 @@ pub extern "C" fn uc_downloads_dir(_input: *const c_char) -> *mut c_char {
     ffi_guard_ptr("uc_downloads_dir", move || {
     json_ptr(serde_json::json!({
         "path": downloads_dir().to_string_lossy(),
+    }))
+    })
+}
+
+/// Real Documents folder (Shell Folders Personal, following
+/// OneDrive redirection) — where Launching Reality publishes
+/// its fleet state for the background-check deferral.
+#[no_mangle]
+pub extern "C" fn uc_documents_dir(_input: *const c_char) -> *mut c_char {
+    ffi_guard_ptr("uc_documents_dir", move || {
+    json_ptr(serde_json::json!({
+        "path": documents_dir().to_string_lossy(),
     }))
     })
 }

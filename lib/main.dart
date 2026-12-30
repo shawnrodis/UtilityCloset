@@ -42,6 +42,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import 'diagnostics.dart';
+import 'fleet_update.dart';
 import 'rust_bridge.dart';
 import 'nav_log.dart';
 import 'update_lock.dart';
@@ -578,7 +579,13 @@ class _ClosetHomeState extends State<ClosetHome>
   String _stagedInstaller = '';
   String _stagedFingerprint = '';
   String _lastDeferReason = '';
-  String _lastBlockedFingerprint = '';
+  // Persisted failed-install pause (Rust state), surfaced in
+  // the heartbeat; the gate logs each pause once and keeps
+  // repeat periodic checks quiet. _updateFailures stays the
+  // in-session check-failure counter driving backoff only.
+  UpdatePauseState _pauseState = const UpdatePauseState();
+  final PauseLogGate _pauseLogGate = PauseLogGate();
+  final DeferralLogGate _lrLogGate = DeferralLogGate();
   DateTime? _lastCheckAt;
   final _rng = Random();
   // Manual fallback after a failed download/verify/launch: the
@@ -645,6 +652,7 @@ class _ClosetHomeState extends State<ClosetHome>
           '${DateTime.now().difference(_sessionStartedAt).inSeconds} '
           'window_visible=$_windowVisible tray_all=$_trayAll '
           'update_failures=$_updateFailures '
+          '${_pauseState.heartbeatFields(DateTime.now())} '
           'update_checking=$_updateChecking');
       diag.flush();
     });
@@ -837,6 +845,7 @@ class _ClosetHomeState extends State<ClosetHome>
             setState(() => _changelog =
                 Map<String, dynamic>.from(r['changelog'] as Map));
           }
+          _syncPauseState(r);
           final last = (r['last_result'] ?? '').toString();
           if (r['ok'] == true && last.isNotEmpty) {
             _logLine('Update: $last (first launch proven).');
@@ -982,13 +991,18 @@ class _ClosetHomeState extends State<ClosetHome>
   // so the buttons disable in the same frame as the press and a
   // double-click lands on a disabled button (and, belt and
   // braces, on this guard). False means already in flight.
-  bool _lockUpdater(String action, String progress) {
+  bool _lockUpdater(String action, String progress,
+      {bool quiet = false}) {
     if (!_updateLock.tryLock(action, progress)) {
       diag.log('updater press deduped: $action while '
           '${_updateLock.action} in progress');
       return false;
     }
-    diag.log('updater buttons locked: $action');
+    // Quiet for a repeat periodic check during a known
+    // failed-install pause: the pause was logged once when it
+    // was first seen, and the lock/unlock pair must not repeat
+    // every check for the whole pause.
+    if (!quiet) diag.log('updater buttons locked: $action');
     if (mounted) setState(() {});
     return true;
   }
@@ -999,10 +1013,11 @@ class _ClosetHomeState extends State<ClosetHome>
   }
 
   // Terminal state: buttons come back and the reason is shown
-  // in the status line and logged.
-  void _unlockUpdater(String reason) {
+  // in the status line and logged (quiet only for repeat
+  // checks during an already-logged pause).
+  void _unlockUpdater(String reason, {bool quiet = false}) {
     if (_updateLock.unlock(reason)) {
-      diag.log('updater buttons unlocked: $reason');
+      if (!quiet) diag.log('updater buttons unlocked: $reason');
       if (mounted) setState(() {});
       // A periodic timer that fired while locked was deduped
       // without rescheduling; restart the cadence here.
@@ -1018,6 +1033,83 @@ class _ClosetHomeState extends State<ClosetHome>
         () => _checkUpdates(silent: true));
   }
 
+  // Sync the persisted pause from a Rust response that carries
+  // it. A failed check response does not, and must not clear
+  // the last known pause.
+  void _syncPauseState(Map<String, dynamic> r) {
+    if (r.containsKey('failed_count')) {
+      _pauseState = UpdatePauseState.fromMap(r);
+    }
+  }
+
+  // Launching Reality catalog deferral for background checks:
+  // fresh fleet state saying this app is current or already
+  // owed an update skips GitHub this cycle (throttled log,
+  // next check jittered). Anything else — no Launching
+  // Reality, stale state, an inconsistent entry — returns
+  // false and the standalone check runs unchanged. Explicit
+  // Check / Reinstall never come through here.
+  Future<bool> _deferToLaunchingReality(String trigger) async {
+    try {
+      final override = Platform.environment['LAUNCHING_REALITY_DIR'];
+      String? documents;
+      if (override == null || override.trim().isEmpty) {
+        try {
+          documents = RustBridge.documentsDirSync();
+        } catch (_) {}
+        if (documents == null || documents.isEmpty) {
+          final home = Platform.environment[
+              Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+          if (home != null && home.isNotEmpty) {
+            documents = p.join(home, 'Documents');
+          }
+        }
+      }
+      final candidates = launchingRealityStateCandidates(
+        overrideDir: override,
+        documentsDir: documents,
+        separator: Platform.pathSeparator,
+      );
+      Object? decoded;
+      for (final path in candidates) {
+        final file = File(path);
+        if (await file.exists()) {
+          decoded = jsonDecode(await file.readAsString());
+          break;
+        }
+      }
+      if (decoded == null) return false;
+      final now = DateTime.now();
+      final decision = evaluateLaunchingRealityState(decoded,
+          now: now, appVersion: appVersion);
+      if (!decision.defer) return false;
+      // A manual check may have started while the file was
+      // being read; it owns the cadence then.
+      if (_updaterLocked) return true;
+      _lastCheckAt = now;
+      if (_lrLogGate.shouldLog(decision.logKey, now)) {
+        diag.log('update check deferred ($trigger): Launching '
+            'Reality catalog fresh, Utility Closet '
+            '${decision.updateState} '
+            '(installed v${decision.installedVersion}, '
+            'latest v${decision.latestVersion}); '
+            'skipping GitHub this cycle');
+      }
+      _diag(decision.updateState == 'owed'
+          ? 'Auto-update: v${decision.latestVersion} owed via Launching Reality'
+          : 'Auto-update: on · Launching Reality catalog fresh · up to date');
+      _updateTimer?.cancel();
+      _updateTimer = Timer(
+          deferredCheckDelay(
+              updateCheckDelay(0, _rng.nextDouble()), _rng.nextDouble()),
+          () => _checkUpdates(silent: true));
+      return true;
+    } catch (_) {
+      // Unreadable/malformed state: standalone check, unchanged.
+      return false;
+    }
+  }
+
   Future<void> _loadChangelog() async {
     try {
       final r = await RustBridge.updateState(appVersion);
@@ -1029,6 +1121,7 @@ class _ClosetHomeState extends State<ClosetHome>
       // report it, a landed build owing proof is picked up here
       // so startup completion still proves it this launch.
       if (r['awaiting_proof'] == true) firstLaunchProofPending = true;
+      _syncPauseState(r);
       diag.log('fleet: Utility Closet v$appVersion '
           'marker=${(r['installed_marker'] ?? '').toString()} '
           'fingerprint=${fingerprintShort((r['installed_fingerprint'] ?? '').toString())} '
@@ -1062,8 +1155,15 @@ class _ClosetHomeState extends State<ClosetHome>
     final checkSw = Stopwatch()..start();
     final checkTrigger = silent ? trigger : 'manual';
     final manual = !silent;
+    // Background checks defer to a fresh Launching Reality
+    // catalog; explicit Check (manual) always asks GitHub.
+    if (silent && await _deferToLaunchingReality(checkTrigger)) {
+      return;
+    }
+    if (_updaterLocked) return;
     if (!_lockUpdater(
-        manual ? 'check' : 'auto-check', 'Checking for updates…')) {
+        manual ? 'check' : 'auto-check', 'Checking for updates…',
+        quiet: silent && _pauseState.isPausedAt(DateTime.now()))) {
       return;
     }
     _updateChecking = true;
@@ -1074,6 +1174,7 @@ class _ClosetHomeState extends State<ClosetHome>
     }
     try {
       final r = await RustBridge.checkUpdate(appVersion, manual: manual);
+      _syncPauseState(r);
       if (r['changelog'] is Map && _changelog == null) {
         setState(() =>
             _changelog = Map<String, dynamic>.from(r['changelog'] as Map));
@@ -1108,22 +1209,33 @@ class _ClosetHomeState extends State<ClosetHome>
         // new fingerprint, so it is never blocked by this.
         _updateFailures = 0;
         setState(() => _updateInfo = null);
-        _unlockUpdater('update paused after failed installs');
-        final untilEpoch = (r['failed_blocked_until'] as num?)?.toInt() ?? 0;
+        if (_pauseState.fingerprint.isEmpty) {
+          _pauseState = UpdatePauseState(
+            fingerprint: (r['fingerprint'] ?? '').toString(),
+            failedCount: _pauseState.failedCount,
+            blockedUntilEpoch: _pauseState.blockedUntilEpoch,
+          );
+        }
+        // The pause line below is the terminal record (once per
+        // fingerprint+expiry); the unlock stays quiet so repeat
+        // periodic checks do not log lock/unlock for hours.
+        _unlockUpdater('update paused after failed installs',
+            quiet: true);
+        final untilEpoch = _pauseState.blockedUntilEpoch;
         final until = untilEpoch > 0
             ? DateTime.fromMillisecondsSinceEpoch(untilEpoch * 1000)
             : null;
         _diag(until != null
             ? 'Auto-update: v${r['version']} paused after failed installs until ${_clock(until)} — Reinstall / patch tries now'
             : 'Auto-update: v${r['version']} paused after failed installs (expires within 24 h) — Reinstall / patch tries now');
-        final fp = (r['fingerprint'] ?? '').toString();
-        final blockKey = '$fp@$untilEpoch';
-        if (_lastBlockedFingerprint != blockKey) {
-          _lastBlockedFingerprint = blockKey;
+        if (_pauseLogGate.shouldLog(_pauseState)) {
           _logLine(
-              'Update v${r['version']} failed to install before, so automatic retry is paused${until != null ? ' until $until' : ' for at most 24 hours'}. Use Reinstall / patch to try again now; a re-uploaded build is not blocked.');
-          diag.log('update blocked: fingerprint='
-              '${fingerprintShort(fp)} until_epoch=$untilEpoch');
+              'Update v${r['version']} failed to install ${_pauseState.failedCount} times, so automatic retry is paused${until != null ? ' until $until' : ' for at most 24 hours'}. Use Reinstall / patch to try again now; a re-uploaded build is not blocked.');
+          diag.log('update paused: version=v${r['version']} '
+              'fingerprint=${fingerprintShort(_pauseState.fingerprint)} '
+              'failed_count=${_pauseState.failedCount} '
+              'until_epoch=$untilEpoch '
+              'until=${until?.toIso8601String() ?? 'within 24 h'}');
         }
       } else if (r['status'] == 'up_to_date' || r['status'] == 'older') {
         _updateFailures = 0;

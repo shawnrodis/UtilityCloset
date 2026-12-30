@@ -44,6 +44,18 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
+Patched 2026-12-30: update-pause logging and Launching Reality
+deferral. A build paused after failed installs now logs the
+pause once (with its failure count and expiry) instead of
+repeating the updater lock/unlock lines on every periodic
+check, and the hourly heartbeat names the persisted pause
+state. When Launching Reality's published fleet state
+(Documents\Launching Reality\state.json) is fresh and says
+Utility Closet is current or already owed an update,
+background checks skip GitHub that cycle; stale or missing
+state, and explicit Check / Reinstall, behave as before.
+Same v1.2.6, rebuilt in place.
+
 Patched 2026-12-28: the installed exe vanished twice after
 pressing X (shortcut and uninstall entry remained; Windows
 Security Protection history showed no Utility Closet entry,

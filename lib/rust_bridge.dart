@@ -349,6 +349,16 @@ class RustBridge {
     return (r['path'] ?? '').toString();
   }
 
+  /// Real Documents folder via the Rust core (Shell Folders
+  /// Personal, following OneDrive redirection) — where
+  /// Launching Reality publishes its fleet state. Synchronous;
+  /// throws if the core is missing, callers fall back to the
+  /// environment.
+  static String documentsDirSync() {
+    final r = _decode(_call('uc_documents_dir', ''));
+    return (r['path'] ?? '').toString();
+  }
+
   /// Synchronous on purpose: this process was relaunched from a
   /// temp copy as the native update/rollback helper
   /// (--update-helper <config.json>). The Rust core waits for
