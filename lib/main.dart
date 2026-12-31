@@ -1492,6 +1492,101 @@ class _ClosetHomeState extends State<ClosetHome>
     diag.flush();
   }
 
+/// One bounded delta attempt (patched 2026-12-31): fetch
+  /// the release manifest, let the Rust core match the
+  /// cached previous installer in Temp by hash, download
+  /// only the delta, and reconstruct. Returns the staged
+  /// installer, or null with the fallback reason logged —
+  /// the caller then downloads in full. Never throws.
+  Future<File?> _tryDeltaDownload(Map<String, dynamic> info,
+      String url, String name, String version) async {
+    try {
+      const prefix =
+          'https://github.com/shawnrodis/UtilityCloset/releases/download/';
+      if (!url.startsWith(prefix)) {
+        throw StateError('installer URL is not this repo\'s release');
+      }
+      final base = url.substring(0, url.lastIndexOf('/'));
+      final digest = (info['asset_digest'] ?? '').toString();
+      final fullSha =
+          digest.startsWith('sha256:') ? digest.substring(7) : '';
+      final fullSize = (info['asset_size'] as int?) ?? 0;
+      final resp = await http
+          .get(Uri.parse('$base/delta-manifest.json'),
+              headers: {'User-Agent': 'UtilityCloset'})
+          .timeout(const Duration(seconds: 30));
+      if (resp.statusCode != 200) {
+        throw StateError('manifest HTTP ${resp.statusCode}');
+      }
+      if (resp.bodyBytes.length > 1024 * 1024) {
+        throw StateError('manifest over 1 MB');
+      }
+      final manifest = jsonDecode(resp.body);
+      if (manifest is! Map<String, dynamic>) {
+        throw StateError('manifest is not a JSON object');
+      }
+      final plan = await RustBridge.deltaPlan({
+        'manifest': manifest,
+        'app': 'utilitycloset',
+        'version': version,
+        'platform': 'windows',
+        'asset_name': name,
+        'full_sha256': fullSha,
+        'full_size': fullSize,
+        'cache_dir': Directory.systemTemp.path,
+        'cache_prefix': 'UtilityCloset-Setup-',
+      });
+      if (plan['ok'] != true) {
+        throw StateError((plan['error'] ?? 'no delta plan').toString());
+      }
+      final deltaAsset = (plan['delta_asset'] ?? '').toString();
+      final deltaSize = (plan['delta_size'] as int?) ?? 0;
+      final deltaFile =
+          File('${Directory.systemTemp.path}\\$deltaAsset');
+      final dresp = await http
+          .get(Uri.parse('$base/$deltaAsset'),
+              headers: {'User-Agent': 'UtilityCloset'})
+          .timeout(const Duration(seconds: 60));
+      if (dresp.statusCode != 200) {
+        throw StateError('delta HTTP ${dresp.statusCode}');
+      }
+      if (dresp.bodyBytes.length != deltaSize) {
+        throw StateError(
+            'delta size ${dresp.bodyBytes.length} != $deltaSize');
+      }
+      await deltaFile.writeAsBytes(dresp.bodyBytes, flush: true);
+      final dest = File('${Directory.systemTemp.path}\\$name');
+      final applied = await RustBridge.applyDelta({
+        'from_path': plan['from_path'],
+        'delta_path': deltaFile.path,
+        'out_path': dest.path,
+        'from_sha256': plan['from_sha256'],
+        'delta_asset': deltaAsset,
+        'delta_sha256': plan['delta_sha256'],
+        'delta_size': deltaSize,
+        'full_sha256': fullSha,
+        'full_size': fullSize,
+      });
+      try {
+        await deltaFile.delete();
+      } catch (_) {}
+      if (applied['ok'] != true) {
+        throw StateError(
+            (applied['error'] ?? 'delta apply failed').toString());
+      }
+      diag.log('delta: path=delta asset=$name '
+          'delta_bytes=$deltaSize full_bytes=$fullSize '
+          'saved_bytes=${fullSize - deltaSize} '
+          'from_sha256=${(plan['from_sha256'] ?? '').toString().substring(0, 12)}');
+      return dest;
+    } catch (e) {
+      final reason = e is StateError ? e.message : '$e';
+      diag.log('delta: path=full fallback_reason='
+          '${reason.length > 160 ? reason.substring(0, 160) : reason}');
+      return null;
+    }
+  }
+
   Future<void> _downloadAndInstallUpdate(
       {Map<String, dynamic>? explicitInfo, bool auto = true}) async {
     final info = explicitInfo ?? _updateInfo;
@@ -1557,6 +1652,11 @@ class _ClosetHomeState extends State<ClosetHome>
           File(_stagedInstaller).existsSync()) {
         dest = File(_stagedInstaller);
         _logLine('Update: reusing staged verified installer $name.');
+      } else if ((dest = await _tryDeltaDownload(
+              info, url, name, version)) !=
+          null) {
+        // Delta reconstructed + hash-verified in the Rust
+        // core; the verifyDownload gate below still runs.
       } else {
         final client = http.Client();
         try {

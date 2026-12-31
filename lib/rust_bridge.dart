@@ -302,6 +302,17 @@ class RustBridge {
             'asset_digest': assetDigest,
           }));
 
+  /// Delta update planning/reconstruction in the Rust core
+  /// (patched 2026-12-31). Both return {ok: false, error}
+  /// on any failure; the caller falls back to full download.
+  static Future<Map<String, dynamic>> deltaPlan(
+          Map<String, dynamic> input) =>
+      _iso('uc_delta_plan', jsonEncode(input));
+
+  static Future<Map<String, dynamic>> applyDelta(
+          Map<String, dynamic> input) =>
+      _iso('uc_apply_delta', jsonEncode(input));
+
   static Future<void> openBackupFolder() async {
     await _isoNoArg('uc_open_backup_folder');
   }

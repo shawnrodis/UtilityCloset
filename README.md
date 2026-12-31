@@ -44,7 +44,7 @@ desktop shortcuts and an uninstaller.
 
 ## What's new in v1.2.6
 
-Tray app with background automatic updates, Send log, and crash reports to Downloads. Patched 2026-12-30: update proof by payload hash/build stamp (a same-version reinstall no longer reads as a failure), health line at the top of copied logs, pre-update disk/clock warnings, and UI-stall logging. Older notes are on the [Releases page](https://github.com/shawnrodis/UtilityCloset/releases).
+Tray app with background automatic updates, Send log, and crash reports to Downloads. Patched 2026-12-31: updates download a small delta against the cached previous installer when one matches, verified by hash with a full-download fallback, and CI builds use exact-key caches with a weekly cold build. Patched 2026-12-30: update proof by payload hash/build stamp (a same-version reinstall no longer reads as a failure), health line at the top of copied logs, pre-update disk/clock warnings, and UI-stall logging. Older notes are on the [Releases page](https://github.com/shawnrodis/UtilityCloset/releases).
 
 ## Features
 
