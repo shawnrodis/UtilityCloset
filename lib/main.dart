@@ -1701,6 +1701,10 @@ class _ClosetHomeState extends State<ClosetHome>
           client.close();
         }
       }
+      // Every branch above assigns dest or throws; the
+      // delta branch's assignment in the condition defeats
+      // null promotion, so assert it once here.
+      dest = dest!;
       // Verify before launching: exact name, size, MZ header, and
       // SHA-256 against GitHub's digest (streamed in the Rust
       // core). A redirect/error page or a truncated/tampered
