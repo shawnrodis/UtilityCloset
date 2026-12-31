@@ -4653,6 +4653,14 @@ struct UpdateState {
     /// expire_failed_block).
     #[serde(default)]
     failed_blocked_until: i64,
+    /// version.txt marker of the build running when the failure
+    /// was recorded. If a later start runs a different marker at
+    /// or past the failed version, another build landed in the
+    /// meantime (Launching Reality, by hand) and the pause is
+    /// stale. Empty in state written before this existed; the
+    /// marker-time proof below covers that.
+    #[serde(default)]
+    failed_marker: String,
     #[serde(default)]
     changelog_dismissed_fingerprint: String,
     #[serde(default)]
@@ -4769,6 +4777,7 @@ fn clear_failed_block(state: &mut UpdateState) {
     state.failed_fingerprint.clear();
     state.failed_count = 0;
     state.failed_blocked_until = 0;
+    state.failed_marker.clear();
 }
 
 /// What the install helper reported, from its outcome marker
@@ -4868,6 +4877,138 @@ fn expire_failed_block(state: &mut UpdateState, now: i64) -> bool {
         return true;
     }
     false
+}
+
+/// Epoch seconds of a fingerprint's asset updated_at field
+/// (name|size|updated_at|digest), when it parses.
+fn fingerprint_updated_epoch(fingerprint: &str) -> Option<i64> {
+    let updated = fingerprint.split('|').nth(2)?;
+    chrono::DateTime::parse_from_rfc3339(updated.trim())
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+/// Epoch seconds of a version.txt marker's compile date/time
+/// ("<version> <date> <time> <build stamp>", NSIS __DATE__ /
+/// __TIME__ in UTC on CI). The stamp token and version token
+/// are skipped by trying every token window against the known
+/// shapes; None when nothing parses, so an unknown marker
+/// proves nothing.
+fn marker_epoch(marker: &str) -> Option<i64> {
+    const FORMATS: [&str; 6] = [
+        "%b %d %Y %H:%M:%S",
+        "%b %d %Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%d %b %Y %H:%M:%S",
+    ];
+    let tokens: Vec<&str> = marker.split_whitespace().collect();
+    for start in 0..tokens.len() {
+        for end in start + 2..=tokens.len() {
+            let window = tokens[start..end].join(" ");
+            for fmt in FORMATS {
+                if let Ok(t) =
+                    chrono::NaiveDateTime::parse_from_str(&window, fmt)
+                {
+                    return Some(t.and_utc().timestamp());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why a recorded failed-install pause is stale at startup, if
+/// it is: the running build already proves a build at or past
+/// the paused fingerprint landed, so the pause names a build
+/// that is no longer owed. This runs at startup, before any
+/// check — the check-side clearing (failed_cleared_by_check)
+/// never runs while Launching Reality's fresh catalog defers
+/// the GitHub check, which left the pause (and its replayed
+/// "did not take" result) in the heartbeat indefinitely after
+/// a newer patch landed by another route. A genuinely current
+/// failure proves none of these: the installed fingerprint is
+/// the older baseline, the marker is the build the failed
+/// install rolled back to, and its compile time predates the
+/// paused asset's upload — that pause stands untouched.
+fn stale_pause_reason(
+    state: &UpdateState,
+    current: &str,
+    marker: &str,
+) -> Option<&'static str> {
+    if state.failed_fingerprint.is_empty() || state.failed_count == 0 {
+        return None;
+    }
+    // A pending update owns its own verdict (first-launch proof
+    // clears, a crash re-blocks); never pre-empt it here.
+    if !state.pending_fingerprint.is_empty() && !state.pending_proven {
+        return None;
+    }
+    let failed_ver = fingerprint_version(&state.failed_fingerprint);
+    let failed_ver = failed_ver.as_deref().map(parse_ver);
+    if state.installed_fingerprint == state.failed_fingerprint
+        && failed_ver == Some(parse_ver(current))
+    {
+        return Some("installed fingerprint is the paused build");
+    }
+    if !state.installed_fingerprint.is_empty()
+        && state.installed_fingerprint != state.failed_fingerprint
+    {
+        if let (Some(installed_ver), Some(failed_ver)) = (
+            fingerprint_version(&state.installed_fingerprint)
+                .as_deref()
+                .map(parse_ver),
+            failed_ver,
+        ) {
+            if installed_ver > failed_ver {
+                return Some("a newer build is installed");
+            }
+            if installed_ver == failed_ver {
+                if let (Some(installed_at), Some(failed_at)) = (
+                    fingerprint_updated_epoch(&state.installed_fingerprint),
+                    fingerprint_updated_epoch(&state.failed_fingerprint),
+                ) {
+                    if installed_at >= failed_at {
+                        return Some(
+                            "a newer same-version build is installed",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let marker_ver = marker
+        .split_whitespace()
+        .next()
+        .map(parse_ver)
+        .unwrap_or((0, 0, 0));
+    if let Some(failed_ver) = failed_ver {
+        if parse_ver(current) >= failed_ver && marker_ver >= failed_ver {
+            if !state.failed_marker.is_empty()
+                && !marker.is_empty()
+                && marker != state.failed_marker
+            {
+                return Some("installed marker changed since the pause");
+            }
+            // Legacy state with no recorded marker: a build
+            // compiled after the paused asset was uploaded is
+            // a different, newer build than the one that failed
+            // (the failed asset itself was compiled before its
+            // upload, so its own marker can never pass this).
+            if let (Some(marker_at), Some(failed_at)) = (
+                marker_epoch(marker),
+                fingerprint_updated_epoch(&state.failed_fingerprint),
+            ) {
+                if marker_at > failed_at {
+                    return Some(
+                        "installed marker is newer than the paused build",
+                    );
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Pure decision: "available" | "patch_available" | "up_to_date" |
@@ -5074,6 +5215,7 @@ fn reconcile_update_state(
             state.failed_fingerprint = state.pending_fingerprint.clone();
             state.failed_count = 2;
             state.failed_blocked_until = now + FAILED_BLOCK_SECS;
+            state.failed_marker = marker.to_string();
             state.last_result = format!(
                 "v{version} crashed on first launch; rolling back and pausing automatic retry for up to 24 hours"
             );
@@ -5096,6 +5238,7 @@ fn reconcile_update_state(
     // from quarantining a build that actually installed.
     if outcome == UpdateOutcome::Failed {
         count_failed(state, &state.pending_fingerprint.clone(), now);
+        state.failed_marker = marker.to_string();
         state.last_result = format!(
             "update to v{} did not take (still on v{current}); rolled back or cancelled (failure {} of 2 before automatic retry pauses for up to 24 hours)",
             state.pending_version, state.failed_count
@@ -5190,8 +5333,52 @@ fn reconcile_once(current: &str) -> ReconcileAction {
         state.pending_attempts,
         state.failed_count,
     );
-    let (changed, action) = reconcile_update_state(
+    let pause_before = (
+        state.failed_fingerprint.clone(),
+        state.failed_count,
+    );
+    let (mut changed, action) = reconcile_update_state(
         &mut state, current, &marker, now_epoch(), outcome);
+    // Settle a pre-existing pause at startup, not only in the
+    // GitHub check: Launching Reality's fresh catalog defers
+    // that check, so a pause made stale by a patch that landed
+    // another way (or simply expired) otherwise persisted in
+    // the heartbeat and replayed its "did not take" result at
+    // every start. Only a pause reconcile left untouched is
+    // judged — a failure counted or a crash block set by this
+    // very launch is genuinely current and stands.
+    if pause_before.1 > 0
+        && state.failed_fingerprint == pause_before.0
+        && state.failed_count == pause_before.1
+    {
+        if let Some(reason) = stale_pause_reason(&state, current, &marker) {
+            disk_log(&format!(
+                "update: clearing stale failed-install pause for {} \
+                 (count {}) — {reason}; installed marker={marker:?} \
+                 installed_fp={}",
+                short_fingerprint(&state.failed_fingerprint),
+                state.failed_count,
+                short_fingerprint(&state.installed_fingerprint),
+            ));
+            clear_failed_block(&mut state);
+            state.last_result = format!(
+                "stale update pause cleared ({reason}); running v{current}"
+            );
+            // The helper result that fed the pause is history
+            // now; drop it so it stops replaying at startup.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_file(dir.join("update-result.txt"));
+            }
+            changed = true;
+        } else if expire_failed_block(&mut state, now_epoch()) {
+            disk_log(&format!(
+                "update: failed-install block settled at startup \
+                 (fingerprint now {:?}, blocked_until {})",
+                state.failed_fingerprint, state.failed_blocked_until
+            ));
+            changed = true;
+        }
+    }
     if changed {
         save_update_state_to(&path, &state);
     }
@@ -7369,13 +7556,29 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
         .unwrap_or_else(|| APP_VERSION.to_string());
     let _ = reconcile_once(&current);
     let path = update_state_path();
-    let state = load_update_state_from(&path);
-    let result_file = update_state_path()
+    let mut state = load_update_state_from(&path);
+    // last_result is consumed on read for the same reason: one
+    // startup log line per result, never a replayed failure.
+    let last_result = std::mem::take(&mut state.last_result);
+    if !last_result.is_empty() {
+        save_update_state_to(&path, &state);
+    }
+    // Consumed on read: the helper result is logged once, on
+    // the first start that sees it, never replayed as a current
+    // failure at every later start.
+    let result_path = update_state_path()
         .parent()
-        .map(|d| d.join("update-result.txt"))
+        .map(|d| d.join("update-result.txt"));
+    let result_file = result_path
+        .as_ref()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|t| t.trim().to_string())
         .unwrap_or_default();
+    if !result_file.is_empty() {
+        if let Some(f) = &result_path {
+            let _ = std::fs::remove_file(f);
+        }
+    }
     disk_log(&format!(
         "startup: UtilityCloset v{current} marker={:?} fingerprint={} awaiting_proof={} autostart_shortcut={} legacy_run={} tray_active={} log=%APPDATA%\\UtilityCloset\\utilitycloset.log",
         installed_marker(),
@@ -7387,7 +7590,7 @@ pub extern "C" fn uc_update_state(input: *const c_char) -> *mut c_char {
         TRAY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)));
     json_ptr(serde_json::json!({
         "changelog": changelog_value(&state, &current),
-        "last_result": state.last_result,
+        "last_result": last_result,
         "helper_result": result_file,
         "installed_marker": installed_marker(),
         "autostart_shortcut": is_start_with_windows(),
@@ -8390,6 +8593,81 @@ mod tests {
     }
 
     #[test]
+    fn stale_pause_clears_at_startup_genuine_pause_stands() {
+        // Field case Dec 30: pause on an afternoon v1.2.6 asset,
+        // a newer same-version patch landed by another route
+        // (marker compiled that evening), installed fingerprint
+        // still the older baseline, no failed_marker recorded.
+        // The GitHub check that used to clear this never runs
+        // while Launching Reality defers it.
+        let paused = "UtilityCloset-Setup-v1.2.6.exe|100|\
+            2026-12-30T15:29:20Z|sha256:d8459b8e05ed";
+        let mut st = UpdateState {
+            installed_fingerprint:
+                "UtilityCloset-Setup-v1.2.6.exe|90|\
+                 2026-12-29T10:00:00Z|sha256:old".into(),
+            failed_fingerprint: paused.into(),
+            failed_count: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_pause_reason(
+                &st, "1.2.6", "1.2.6 Dec 30 2026 21:59:57 9171d6da"),
+            Some("installed marker is newer than the paused build"));
+        // Genuinely current failure: still running the build the
+        // failed install rolled back to (marker predates the
+        // paused asset, installed fingerprint is the baseline).
+        assert_eq!(
+            stale_pause_reason(
+                &st, "1.2.6", "1.2.6 Dec 29 2026 09:00:00 abc123"),
+            None);
+        // Recorded marker: unchanged marker stands, a changed
+        // marker at the same version clears.
+        st.failed_marker = "1.2.6 Dec 29 2026 09:00:00 abc123".into();
+        assert_eq!(
+            stale_pause_reason(
+                &st, "1.2.6", "1.2.6 Dec 29 2026 09:00:00 abc123"),
+            None);
+        assert_eq!(
+            stale_pause_reason(
+                &st, "1.2.6", "1.2.6 Dec 30 2026 16:00:00 def456"),
+            Some("installed marker changed since the pause"));
+        // Installed fingerprint alone proves it: the paused
+        // build itself, a newer same-version build, a newer
+        // version. An older baseline proves nothing.
+        st.failed_marker.clear();
+        st.installed_fingerprint = paused.into();
+        assert!(stale_pause_reason(&st, "1.2.6", "").is_some());
+        st.installed_fingerprint =
+            "UtilityCloset-Setup-v1.2.6.exe|110|\
+             2026-12-30T22:01:01Z|sha256:new".into();
+        assert!(stale_pause_reason(&st, "1.2.6", "").is_some());
+        st.installed_fingerprint =
+            "UtilityCloset-Setup-v1.2.7.exe|110|\
+             2026-12-30T22:01:01Z|sha256:new".into();
+        assert!(stale_pause_reason(&st, "1.2.7", "").is_some());
+        st.installed_fingerprint =
+            "UtilityCloset-Setup-v1.2.5.exe|90|\
+             2026-12-29T10:00:00Z|sha256:old".into();
+        assert_eq!(stale_pause_reason(&st, "1.2.5", ""), None);
+        // A pending unproven update owns its verdict.
+        st.installed_fingerprint = paused.into();
+        st.pending_fingerprint = paused.into();
+        assert_eq!(stale_pause_reason(&st, "1.2.6", ""), None);
+        // No pause recorded: nothing to clear.
+        assert_eq!(
+            stale_pause_reason(&UpdateState::default(), "1.2.6", ""),
+            None);
+        // Marker shapes parse; junk proves nothing.
+        assert!(marker_epoch("1.2.6 Dec 30 2026 21:59:57 9171d6da")
+            .is_some());
+        assert!(marker_epoch("1.2.6 12/30/2026 9:59:57 PM 9171d6da")
+            .is_some());
+        assert_eq!(marker_epoch("1.2.6 stamp-a"), None);
+        assert_eq!(marker_epoch(""), None);
+    }
+
+    #[test]
     fn manifest_hashes_payload_not_stamp_or_asides() {
         let base = std::env::temp_dir()
             .join(format!("uc-manifest-test-{}", std::process::id()));
@@ -8649,6 +8927,7 @@ mod tests {
             pending_attempts: 1, pending_proven: true,
             pending_backup_path: "bk".into(),
             failed_fingerprint: "f|4".into(), failed_count: 2, failed_blocked_until: 12345,
+            failed_marker: "fm".into(),
             changelog_dismissed_fingerprint: "d".into(), last_result: "r".into() };
         assert!(save_update_state_to(&path, &st));
         let back = load_update_state_from(&path);
@@ -8662,6 +8941,7 @@ mod tests {
         assert_eq!(back.failed_fingerprint, "f|4");
         assert_eq!(back.failed_blocked_until, 12345);
         assert_eq!(back.failed_count, 2);
+        assert_eq!(back.failed_marker, "fm");
         // Legacy state files (pre-1.2.6 fields only) still parse.
         let legacy: UpdateState = serde_json::from_str(
             "{\"installed_fingerprint\":\"a\",\"dismissed_fingerprint\":\"b\"}").unwrap();
